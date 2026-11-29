@@ -108,7 +108,9 @@ func NewExecutor(suite *Suite, testCases []TestCase, suiteDir string, includeDis
 			policies = filterEnabledPolicies(policies)
 		}
 
-		if err := celEngine.LoadPolicies(policies, "", includeDisabled); err != nil {
+		// Rule files carry no phase mode, so evaluate as a gateway whose phase mode is
+		// enforce: rules deny, and a rule's own mode: audit_only still applies.
+		if err := celEngine.LoadPolicies(policies, config.PolicyModeEnforce, includeDisabled); err != nil {
 			return nil, fmt.Errorf("failed to load CEL policies into engine: %w", err)
 		}
 
@@ -132,7 +134,8 @@ func NewExecutor(suite *Suite, testCases []TestCase, suiteDir string, includeDis
 			policies = filterEnabledResponsePolicies(policies)
 		}
 
-		if err := celResponseEngine.LoadPolicies(policies, "", includeDisabled); err != nil {
+		// Same phase mode as the request engine above.
+		if err := celResponseEngine.LoadPolicies(policies, config.PolicyModeEnforce, includeDisabled); err != nil {
 			return nil, fmt.Errorf("failed to load CEL response policies into engine: %w", err)
 		}
 
