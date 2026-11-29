@@ -525,12 +525,10 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 	// Get the appropriate client for this session
 	clientInfo, err := g.getOrConnectSessionClient(ctx, sessionID, clientName)
 	if err != nil {
-		// Check if this is a session expired error - pass it through directly
-		if IsSessionExpiredError(err) {
-			return nil, err
-		}
-		// Other client errors - wrap with context
-		return nil, fmt.Errorf("client not found for session: %w", err)
+		// Every error from getOrConnectSessionClient is safe for the agent
+		// and says what failed, session expiry included, so it passes
+		// through unwrapped.
+		return nil, err
 	}
 
 	// Create a new request with the original tool name
@@ -896,11 +894,10 @@ func (g *Gateway) HandlePromptCall(ctx context.Context, req mcp.GetPromptRequest
 	// Get the appropriate client for this session
 	clientInfo, err := g.getOrConnectSessionClient(ctx, sessionID, clientName)
 	if err != nil {
-		// Check if this is a session expired error - pass it through directly
-		if IsSessionExpiredError(err) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("client not found for session: %w", err)
+		// Every error from getOrConnectSessionClient is safe for the agent
+		// and says what failed, session expiry included, so it passes
+		// through unwrapped.
+		return nil, err
 	}
 
 	// Create a new request with the original prompt name
@@ -934,11 +931,10 @@ func (g *Gateway) handleResourceRequest(ctx context.Context, req mcp.ReadResourc
 	// Get the appropriate client for this session
 	clientInfo, err := g.getOrConnectSessionClient(ctx, sessionID, clientName)
 	if err != nil {
-		// Check if this is a session expired error - pass it through directly
-		if IsSessionExpiredError(err) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("client not found for session: %w", err)
+		// Every error from getOrConnectSessionClient is safe for the agent
+		// and says what failed, session expiry included, so it passes
+		// through unwrapped.
+		return nil, err
 	}
 
 	// Create a new request with the original URI

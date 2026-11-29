@@ -306,3 +306,71 @@ func TestDownstreamCallError(t *testing.T) {
 		})
 	}
 }
+
+// TestGetOrConnectSessionClientErrors verifies the errors
+// getOrConnectSessionClient returns without trying to connect. Handlers return
+// them to the agent unwrapped, so each must say on its own what is wrong: a
+// missing session asks for rediscovery, a pass-through client asks for
+// credentials and discovery, and a name no config entry has says so instead of
+// sending the agent to discover a server that doesn't exist.
+func TestGetOrConnectSessionClientErrors(t *testing.T) {
+	const sessionID = "test-session"
+
+	tests := []struct {
+		name           string
+		sessionID      string
+		clientName     string
+		wantExpired    bool
+		wantErrMessage string
+	}{
+		{
+			name:        "session does not exist",
+			sessionID:   "missing-session",
+			clientName:  "secure",
+			wantExpired: true,
+		},
+		{
+			name:           "pass-through client not connected",
+			sessionID:      sessionID,
+			clientName:     "secure",
+			wantErrMessage: "client 'secure' not connected for this session. Call 'maybedont__discover_tools' with client filter 'secure' to connect",
+		},
+		{
+			name:           "client not configured",
+			sessionID:      sessionID,
+			clientName:     "unknown",
+			wantErrMessage: "no downstream server named 'unknown' is configured",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			logger := newTestLogger(t)
+
+			cfg := config.ClientConfig{Type: "http", DownstreamURL: "http://127.0.0.1:1/mcp"}
+			cfg.Auth.PassThrough.Enabled = true
+			cfg.Auth.PassThrough.Headers = []config.CredentialMapping{
+				{SourceHeader: "X-Token", TargetHeader: "Authorization"},
+			}
+
+			cm := NewClientManager(ctx, logger)
+			require.NoError(t, cm.InitializeClients(ctx, map[string]config.ClientConfig{"secure": cfg}))
+			t.Cleanup(func() { _ = cm.Close(ctx) })
+			_, err := cm.sessionManager.CreateSession(sessionID)
+			require.NoError(t, err)
+
+			gw := &Gateway{logger: logger, clientManager: cm, config: &config.Config{}}
+
+			clientInfo, err := gw.getOrConnectSessionClient(ctx, tt.sessionID, tt.clientName)
+			require.Error(t, err)
+			assert.Nil(t, clientInfo)
+			if tt.wantExpired {
+				var expired *SessionExpiredError
+				assert.ErrorAs(t, err, &expired)
+				return
+			}
+			assert.Equal(t, tt.wantErrMessage, err.Error())
+		})
+	}
+}

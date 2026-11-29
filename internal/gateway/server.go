@@ -1155,7 +1155,9 @@ func (g *Gateway) ensurePassThroughClient(ctx context.Context, sessionID, client
 // validation, so a denied or invalid request never spawns a process or opens
 // a connection. Pass-through clients are connected earlier, by
 // ensurePassThroughClient, when credentials are present; one that still
-// isn't connected returns the guidance error from GetSessionClient.
+// isn't connected returns the guidance error from GetSessionClient. Every
+// error it returns is safe to show the agent and makes sense on its own, so
+// handlers return it unwrapped.
 func (g *Gateway) getOrConnectSessionClient(ctx context.Context, sessionID, clientName string) (*SessionClientInfo, error) {
 	clientInfo, err := g.clientManager.GetSessionClient(sessionID, clientName)
 	if err == nil || IsSessionExpiredError(err) {
@@ -1163,7 +1165,12 @@ func (g *Gateway) getOrConnectSessionClient(ctx context.Context, sessionID, clie
 	}
 
 	cfg, ok := g.clientManager.GetClientConfigs()[clientName]
-	if !ok || cfg.Auth.PassThrough.Enabled {
+	if !ok {
+		// GetSessionClient's error would send the agent to discover a
+		// server that isn't configured.
+		return nil, fmt.Errorf("no downstream server named '%s' is configured", clientName)
+	}
+	if cfg.Auth.PassThrough.Enabled {
 		return nil, err
 	}
 
