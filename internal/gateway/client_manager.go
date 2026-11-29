@@ -343,10 +343,11 @@ func (cm *ClientManager) createClient(ctx context.Context, name string, cfg conf
 
 	switch cfg.Type {
 	case "stdio":
+		// Args aren't logged: ${VAR} is expanded in them, so they can hold
+		// secrets.
 		cm.logger.Debug(ctx, "Initializing STDIO MCP client",
 			zap.String("name", name),
-			zap.String("command", cfg.Command),
-			zap.Any("command_args", cfg.CommandArgs))
+			zap.String("command", cfg.Command))
 		cl, err = client.NewStdioMCPClientWithOptions(cfg.Command, nil, cfg.CommandArgs,
 			transport.WithCommandFunc(stdioCommandFunc(cfg.Env)))
 	case "sse":

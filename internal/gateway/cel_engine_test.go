@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -2122,6 +2123,49 @@ func TestCELEngine_EvaluateCLICommand_ContinuesAfterRuleError(t *testing.T) {
 			require.NotNil(t, results.RulesDetails)
 			assert.Equal(t, tt.wantRuleResults, ruleResultSummary(results.RulesDetails), "rule results")
 			assert.Equal(t, tt.wantDecidingRule, results.RulesDetails.DecidingRule, "DecidingRule")
+		})
+	}
+}
+
+// TestCELPolicyEngine_DefaultRequestRules verifies that the CEL request rules
+// the gateway bootstraps on first run use mcp_expression rather than the legacy
+// expression field, load into the engine, and deny the GitHub tools they name
+// while allowing others.
+func TestCELPolicyEngine_DefaultRequestRules(t *testing.T) {
+	configDir := t.TempDir()
+	require.NoError(t, config.DumpDefaults(configDir, false))
+	policies, err := config.LoadPoliciesFromFile(filepath.Join(configDir, "cel_request_rules.yaml"))
+	require.NoError(t, err)
+	require.NotEmpty(t, policies)
+	for _, policy := range policies {
+		assert.Empty(t, policy.Expression, "rule %s uses the legacy expression field", policy.Name)
+		assert.NotEmpty(t, policy.MCPExpression, "rule %s has no mcp_expression", policy.Name)
+	}
+
+	engine, err := NewCELPolicyEngine(context.Background(), config.NewSessionLogger(zaptest.NewLogger(t)))
+	require.NoError(t, err)
+	require.NoError(t, engine.LoadPolicies(policies, config.PolicyModeEnforce))
+
+	tests := []struct {
+		name        string
+		tool        string
+		wantAllowed bool
+	}{
+		{name: "delete file denied", tool: "github__delete_file", wantAllowed: false},
+		{name: "delete workflow run logs denied", tool: "github__delete_workflow_run_logs", wantAllowed: false},
+		{name: "other tool allowed", tool: "github__create_issue", wantAllowed: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := mcp.CallToolRequest{
+				Request: mcp.Request{Method: "tools/call"},
+				Params:  mcp.CallToolParams{Name: tt.tool},
+			}
+			results, err := engine.EvaluateToolCall(context.Background(), req, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantAllowed, results.Allowed)
+			assert.False(t, results.FailedOpen)
 		})
 	}
 }

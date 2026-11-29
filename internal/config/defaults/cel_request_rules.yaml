@@ -3,7 +3,7 @@ rules:
 - name: deny-github-delete-file
   description: Deny github delete file
   enabled: true
-  expression: |-
+  mcp_expression: |-
     get(request, "method", "") == "tools/call" &&
     get(request.params, "name", "") == "github__delete_file"
   action: deny
@@ -11,7 +11,7 @@ rules:
 - name: deny-github-delete-workflow-run-logs
   description: Deny github__delete_workflow_run_logs
   enabled: true
-  expression: |-
+  mcp_expression: |-
     get(request, "method", "") == "tools/call" &&
     get(request.params, "name", "") == "github__delete_workflow_run_logs"
   action: deny

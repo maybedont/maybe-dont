@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -16,7 +15,7 @@ type DownstreamServerInfo struct {
 	Name            string   `json:"name"`
 	Type            string   `json:"type"`
 	URL             string   `json:"url,omitempty"`
-	Command         string   `json:"command,omitempty"`
+	Command         string   `json:"command,omitempty"` // stdio only, without args
 	ToolsDiscovered bool     `json:"tools_discovered"`
 	ToolsCount      int      `json:"tools_count"`
 	Tools           []string `json:"tools,omitempty"`
@@ -149,16 +148,9 @@ func (h *NativeToolsHandler) handleListDownstreamServers(ctx context.Context, re
 		case "http", "sse":
 			info.URL = redactedDownstreamURL(configuredDownstreamURL(cfg))
 		case "stdio":
-			// Build command string
-			if len(cfg.CommandArgs) > 0 || len(cfg.Args) > 0 {
-				args := cfg.CommandArgs
-				if len(args) == 0 {
-					args = cfg.Args
-				}
-				info.Command = cfg.Command + " " + strings.Join(args, " ")
-			} else {
-				info.Command = cfg.Command
-			}
+			// Args are left out: ${VAR} is expanded in them at load time, so
+			// they can hold secrets such as --api-key values.
+			info.Command = cfg.Command
 		}
 
 		// Include tool names if requested

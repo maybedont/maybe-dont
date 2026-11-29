@@ -188,3 +188,64 @@ func TestE2E_DownstreamUnauthorizedAfterConnect(t *testing.T) {
 		"call to downstream server 'remote' failed: authorization required; check the headers configured for this server",
 		ts.Listener.Addr().String())
 }
+
+// TestE2E_ConnectFailureMessageHasNoPrefix verifies the exact message an agent
+// gets when the gateway can't connect a downstream for its session, on a tool
+// call, a prompt get and a resource read. The connect error already names the
+// server and says where to look, so the gateway returns it as is, without a
+// "client not found for session" prefix that would misdescribe the failure.
+func TestE2E_ConnectFailureMessageHasNoPrefix(t *testing.T) {
+	// The mcp-go client renders the JSON-RPC internal error code as the
+	// "internal error: " prefix; everything after it is the gateway's text.
+	const want = "internal error: failed to connect to downstream server 'remote'; see the gateway log for details"
+
+	tests := []struct {
+		name string
+		call func(ctx context.Context, c *client.Client) error
+	}{
+		{
+			name: "tool call",
+			call: func(ctx context.Context, c *client.Client) error {
+				_, err := callTool(ctx, c, "remote__echo", map[string]any{"message": "hi"})
+				return err
+			},
+		},
+		{
+			name: "prompt get",
+			call: func(ctx context.Context, c *client.Client) error {
+				req := mcp.GetPromptRequest{}
+				req.Params.Name = "remote__greet"
+				_, err := c.GetPrompt(ctx, req)
+				return err
+			},
+		},
+		{
+			name: "resource read",
+			call: func(ctx context.Context, c *client.Client) error {
+				req := mcp.ReadResourceRequest{}
+				req.Params.URI = "remote__test://hello"
+				_, err := c.ReadResource(ctx, req)
+				return err
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, yaml := startSecretURLDownstream(t, "remote", false)
+			gw := startE2EGateway(t, yaml)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			// The gateway discovers the downstream at startup, so its tools,
+			// prompts and resources stay registered after it goes away and a
+			// new session's first request has to connect it.
+			ts.CloseClientConnections()
+			ts.Close()
+
+			err := tt.call(ctx, gw.connect(t, nil))
+			require.ErrorIs(t, err, mcp.ErrInternalError)
+			require.Equal(t, want, err.Error())
+		})
+	}
+}

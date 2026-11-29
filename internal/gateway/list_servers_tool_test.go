@@ -107,7 +107,7 @@ func TestListDownstreamServers_BasicResponse(t *testing.T) {
 
 	require.NotNil(t, awsDocs)
 	assert.Equal(t, "stdio", awsDocs.Type)
-	assert.Equal(t, "uvx awslabs.aws-documentation-mcp-server@latest", awsDocs.Command)
+	assert.Equal(t, "uvx", awsDocs.Command) // Args are left out; they can hold secrets
 	assert.Equal(t, 2, awsDocs.ToolsCount)
 	assert.True(t, awsDocs.ToolsDiscovered)
 	assert.Empty(t, awsDocs.Tools) // Not requested
@@ -526,6 +526,65 @@ func TestListDownstreamServers_URLCredentialsRemoved(t *testing.T) {
 			require.NoError(t, json.Unmarshal([]byte(text.Text), &response))
 			require.Len(t, response.Servers, 1)
 			assert.Equal(t, tt.wantURL, response.Servers[0].URL)
+		})
+	}
+}
+
+// TestListDownstreamServers_StdioArgsOmitted verifies that a stdio server's
+// entry shows only its command. Args are expanded from ${VAR} at load time and
+// often carry secrets such as --api-key ${KEY}, so none of them may reach the
+// agent, whether set as command_args, its args alias, or both.
+func TestListDownstreamServers_StdioArgsOmitted(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  config.ClientConfig
+	}{
+		{
+			name: "command_args",
+			cfg:  config.ClientConfig{Type: "stdio", Command: "mcp-server", CommandArgs: []string{"--api-key", "SECRET-KEY"}},
+		},
+		{
+			name: "args alias",
+			cfg:  config.ClientConfig{Type: "stdio", Command: "mcp-server", Args: []string{"--token=SECRET-TOKEN"}},
+		},
+		{
+			name: "both set",
+			cfg: config.ClientConfig{
+				Type: "stdio", Command: "mcp-server",
+				CommandArgs: []string{"--api-key", "SECRET-KEY"},
+				Args:        []string{"--token=SECRET-TOKEN"},
+			},
+		},
+		{
+			name: "no args",
+			cfg:  config.ClientConfig{Type: "stdio", Command: "mcp-server"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := NewNativeToolsHandler(&config.Config{}, newTestLogger(t), "")
+			handler.SetClientConfigProvider(&mockClientConfigProvider{
+				configs: map[string]config.ClientConfig{"local": tt.cfg},
+			})
+
+			req := mcp.CallToolRequest{}
+			req.Params.Name = ToolListDownstreamServers
+			result, err := handler.handleListDownstreamServers(context.Background(), req)
+			require.NoError(t, err)
+			require.False(t, result.IsError)
+
+			text, ok := mcp.AsTextContent(result.Content[0])
+			require.True(t, ok)
+			for _, arg := range append(append([]string{}, tt.cfg.CommandArgs...), tt.cfg.Args...) {
+				assert.NotContains(t, text.Text, arg)
+			}
+			assert.NotContains(t, text.Text, "SECRET")
+
+			var response ListDownstreamServersResponse
+			require.NoError(t, json.Unmarshal([]byte(text.Text), &response))
+			require.Len(t, response.Servers, 1)
+			assert.Equal(t, "mcp-server", response.Servers[0].Command)
 		})
 	}
 }

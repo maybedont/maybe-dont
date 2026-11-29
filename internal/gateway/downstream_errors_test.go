@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/server"
@@ -198,4 +199,37 @@ func TestCreateClientMCPGoLogsRedacted(t *testing.T) {
 	require.NotEmpty(t, logs.FilterMessage("failed to send close request").All(),
 		"mcp-go's close error should reach the gateway logger")
 	requireLogsExclude(t, logs, "SECRET")
+}
+
+// TestCreateClientStdioLogsOmitArgs verifies that connecting a stdio server
+// logs its command but none of its args, which can hold secrets expanded from
+// ${VAR}. The command doesn't exist, so the connect fails and its error path
+// is covered too.
+func TestCreateClientStdioLogsOmitArgs(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "flag and value", args: []string{"--api-key", "SECRET"}},
+		{name: "flag with equals", args: []string{"--token=SECRET"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			logger, logs := newObservedLogger()
+			cm := NewClientManager(ctx, logger)
+			command := filepath.Join(t.TempDir(), "missing-mcp-server")
+			cfg := config.ClientConfig{Type: "stdio", Command: command, CommandArgs: tt.args}
+
+			_, err := cm.createClient(ctx, "local", cfg)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "SECRET")
+
+			initLogs := logs.FilterMessage("Initializing STDIO MCP client").All()
+			require.Len(t, initLogs, 1)
+			require.Equal(t, command, initLogs[0].ContextMap()["command"])
+			requireLogsExclude(t, logs, "SECRET")
+		})
+	}
 }
