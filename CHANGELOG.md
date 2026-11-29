@@ -1,3 +1,34 @@
+## v1.9.0 (2026-11-29)
+
+### BREAKING CHANGE
+
+- server.sse.tls never enabled TLS and is now rejected at
+startup with "server.sse.tls is not supported and has been removed;
+terminate TLS in a reverse proxy in front of the gateway, then remove
+server.sse.tls from your config". Remove the block (or the
+MAYBE_DONT_SERVER_SSE_TLS_* env vars) and terminate TLS in a reverse proxy.
+- a stdio server that relied on a gateway environment
+variable outside that basic set must now list it under `env`, e.g.
+`GITHUB_TOKEN: "${GITHUB_TOKEN}"`.
+
+### Feat
+
+- remove unused server.sse.tls setting (#162)
+- give stdio servers a minimal environment plus configured env (#159)
+- expose tool variable in CEL policies (#157)
+
+### Fix
+
+- warn when a CEL request rule uses the deprecated expression field (#168)
+- load CEL rules in test policies with enforce phase mode (#167)
+- agent-facing cleanup for 1.9.0 (#166)
+- keep evaluating CEL rules after a rule errors (#164)
+- keep downstream URLs and raw errors away from agents (#163)
+- explain 4xx on http downstream initialize instead of blaming SSE (#161)
+- fail startup when the config file cannot be parsed (#160)
+- say how to run without an AI API key (#158)
+- connect downstream servers on first use in every session (#156)
+
 ## v1.8.0 (2026-11-20)
 
 ### Fix
