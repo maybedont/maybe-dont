@@ -9,6 +9,7 @@ import (
 	"github.com/maybedont/maybe-dont/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest"
 )
 
@@ -2168,4 +2169,79 @@ func TestCELPolicyEngine_DefaultRequestRules(t *testing.T) {
 			assert.False(t, results.FailedOpen)
 		})
 	}
+}
+
+// TestCELPolicyEngine_LegacyExpressionWarning verifies that loading CEL request
+// rules logs one Warn per rule that relies on the deprecated expression field:
+// one kind when expression stands in for an empty mcp_expression, another when
+// both are set and expression is ignored. A rule with only mcp_expression logs
+// nothing. The warning carries the rule name and never the expression text,
+// which can hold literal values.
+func TestCELPolicyEngine_LegacyExpressionWarning(t *testing.T) {
+	const secretLiteral = "SECRET-LITERAL"
+
+	tests := []struct {
+		name        string
+		policy      config.Policy
+		wantMessage string // empty means no warning
+	}{
+		{
+			name:        "legacy expression only",
+			policy:      config.Policy{Name: "legacy-rule", Expression: `tool.name == "` + secretLiteral + `"`},
+			wantMessage: "CEL request rule 'legacy-rule' uses the deprecated `expression` field; rename it to `mcp_expression`",
+		},
+		{
+			name: "both fields set",
+			policy: config.Policy{
+				Name:          "both-rule",
+				Expression:    `tool.name == "` + secretLiteral + `"`,
+				MCPExpression: `tool.name == "other"`,
+			},
+			wantMessage: "CEL request rule 'both-rule' sets both `expression` and `mcp_expression`; `expression` is ignored and `mcp_expression` is used",
+		},
+		{
+			name:   "mcp_expression only",
+			policy: config.Policy{Name: "modern-rule", MCPExpression: `tool.name == "` + secretLiteral + `"`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger, logs := newObservedLogger()
+			engine, err := NewCELPolicyEngine(context.Background(), logger)
+			require.NoError(t, err)
+
+			policy := tt.policy
+			policy.Action = config.PolicyActionDeny
+			require.NoError(t, engine.LoadPolicies([]config.Policy{policy}, config.PolicyModeEnforce))
+
+			warnings := logs.FilterLevelExact(zapcore.WarnLevel).All()
+			if tt.wantMessage == "" {
+				assert.Empty(t, warnings)
+				return
+			}
+			require.Len(t, warnings, 1)
+			assert.Equal(t, tt.wantMessage, warnings[0].Message)
+			assert.Equal(t, policy.Name, warnings[0].ContextMap()["rule"])
+			requireLogsExclude(t, logs, secretLiteral)
+		})
+	}
+}
+
+// TestCELResponsePolicyEngine_ExpressionNoWarning verifies that CEL response
+// rules, whose only expression field is expression, load the shipped defaults
+// without any deprecation warning.
+func TestCELResponsePolicyEngine_ExpressionNoWarning(t *testing.T) {
+	configDir := t.TempDir()
+	require.NoError(t, config.DumpDefaults(configDir, false))
+	policies, err := config.LoadResponsePoliciesFromFile(filepath.Join(configDir, "cel_response_rules.yaml"))
+	require.NoError(t, err)
+	require.NotEmpty(t, policies)
+
+	logger, logs := newObservedLogger()
+	engine, err := NewCELResponsePolicyEngine(context.Background(), logger)
+	require.NoError(t, err)
+	require.NoError(t, engine.LoadPolicies(policies, config.PolicyModeEnforce, true))
+
+	assert.Empty(t, logs.FilterLevelExact(zapcore.WarnLevel).All())
 }

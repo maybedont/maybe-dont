@@ -108,9 +108,18 @@ func (e *CELPolicyEngine) LoadPolicies(policies []config.Policy, topLevelMode co
 
 		// Resolve MCP expression with fallback from legacy Expression field.
 		// If MCPExpression is empty, fall back to Expression for backwards compatibility.
+		// Only the rule name is logged: expressions can hold literal values.
 		mcpExpr := policy.MCPExpression
-		if mcpExpr == "" {
+		switch {
+		case mcpExpr == "" && policy.Expression != "":
 			mcpExpr = policy.Expression // Fallback to legacy field
+			e.logger.Warn(context.Background(), fmt.Sprintf(
+				"CEL request rule '%s' uses the deprecated `expression` field; rename it to `mcp_expression`", policy.Name),
+				zap.String("rule", policy.Name))
+		case mcpExpr != "" && policy.Expression != "":
+			e.logger.Warn(context.Background(), fmt.Sprintf(
+				"CEL request rule '%s' sets both `expression` and `mcp_expression`; `expression` is ignored and `mcp_expression` is used", policy.Name),
+				zap.String("rule", policy.Name))
 		}
 
 		e.logger.Debug(context.Background(), "Loading request policy",
