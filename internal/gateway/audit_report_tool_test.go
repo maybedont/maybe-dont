@@ -326,3 +326,71 @@ func TestGetEntriesForReport_IncludesEntriesWithoutTool(t *testing.T) {
 	assert.Contains(t, summary, "CLI: kubectl", "CLI audit-only denial should appear in its samples")
 	assert.Contains(t, summary, "CLI: aws", "CLI fail-open entry should appear in its samples")
 }
+
+func TestGetEntriesForReport_AsyncCompletionRowsNotCountedAsRequests(t *testing.T) {
+	// Tests that async_completion follow-up rows, which repeat the original action
+	// after AI rules finish, don't count as extra requests, while the AI denials
+	// recorded only on those rows still reach the denied-by-policy tally.
+	asyncAIDeny := &AuditValidationInfo{AI: &AuditAIResult{Action: "deny", DecidingRule: "ai-no-destructive"}}
+	tests := []struct {
+		name         string
+		fixtures     []auditLogFixture
+		wantTotal    int
+		wantSuccess  int
+		wantDenied   int
+		wantTopTools map[string]int
+		wantByPolicy map[string]int
+	}{
+		{
+			name: "CLI allow with async AI deny",
+			fixtures: []auditLogFixture{
+				{id: "cli-1", source: "cli", cli: fixtureGhCLI, action: "allow"},
+				{id: "cli-1-async", source: "cli", cli: fixtureGhCLI, action: "allow", actionReason: "async_completion", requestValidation: asyncAIDeny},
+			},
+			wantTotal: 1, wantSuccess: 1, wantDenied: 0,
+			wantTopTools: map[string]int{},
+			wantByPolicy: map[string]int{"ai-no-destructive": 1},
+		},
+		{
+			name: "intercept deny with async completion",
+			fixtures: []auditLogFixture{
+				{id: "int-1", source: "intercept", tool: fixtureGitHubTool, action: "deny", actionReason: "request_policy"},
+				{id: "int-1-async", source: "intercept", tool: fixtureGitHubTool, action: "deny", actionReason: "async_completion", requestValidation: asyncAIDeny},
+			},
+			wantTotal: 1, wantSuccess: 0, wantDenied: 1,
+			wantTopTools: map[string]int{"github__create_issue": 1},
+			wantByPolicy: map[string]int{"ai-no-destructive": 1},
+		},
+		{
+			name: "mixed CLI, intercept and MCP",
+			fixtures: []auditLogFixture{
+				{id: "mcp-1", source: "mcp", tool: fixtureGitHubTool, action: "allow"},
+				{id: "cli-1", source: "cli", cli: fixtureGhCLI, action: "allow"},
+				{id: "int-1", source: "intercept", tool: fixtureGitHubTool, action: "allow"},
+				{id: "cli-1-async", source: "cli", cli: fixtureGhCLI, action: "allow", actionReason: "async_completion"},
+				{id: "int-1-async", source: "intercept", tool: fixtureGitHubTool, action: "allow", actionReason: "async_completion"},
+			},
+			wantTotal: 3, wantSuccess: 3, wantDenied: 0,
+			wantTopTools: map[string]int{"github__create_issue": 2},
+			wantByPolicy: map[string]int{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.NativeTools.AuditReport.Enabled = true
+			cfg.NativeTools.AuditReport.MaxEntries = 1000
+			handler := NewNativeToolsHandler(cfg, newTestLogger(t), writeDirectAuditLog(t, tt.fixtures))
+
+			entries, stats, err := handler.getEntriesForReport(context.Background(), "7d")
+			require.NoError(t, err)
+			assert.Len(t, entries, len(tt.fixtures), "async rows are still returned to the report")
+			assert.Equal(t, tt.wantTotal, stats.TotalRequests)
+			assert.Equal(t, tt.wantSuccess, stats.SuccessCount)
+			assert.Equal(t, tt.wantDenied, stats.DeniedCount)
+			assert.Equal(t, 0, stats.ErrorCount)
+			assert.Equal(t, tt.wantTopTools, stats.TopTools)
+			assert.Equal(t, tt.wantByPolicy, stats.DeniedByPolicy)
+		})
+	}
+}

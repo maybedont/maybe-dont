@@ -226,41 +226,46 @@ func (h *NativeToolsHandler) getEntriesForReport(ctx context.Context, timeRangeS
 		if entry.Audit == nil {
 			continue
 		}
-		stats.TotalRequests++
+		// An async_completion row is a follow-up to a request that already has its own row,
+		// so it doesn't count as another request. Its late AI results live only on this row,
+		// though, so it still feeds the denied-by-policy tally below.
+		if ActionReason(entry.Audit.ActionReason) != ActionReasonAsyncCompletion {
+			stats.TotalRequests++
 
-		// Count by action (allow/deny)
-		switch entry.Audit.Action {
-		case string(config.PolicyActionAllow):
-			stats.SuccessCount++
-		case string(config.PolicyActionDeny):
-			stats.DeniedCount++
-			stats.SuccessfulDenies++ // Track successful denials
-		default:
-			stats.ErrorCount++
-		}
+			// Count by action (allow/deny)
+			switch entry.Audit.Action {
+			case string(config.PolicyActionAllow):
+				stats.SuccessCount++
+			case string(config.PolicyActionDeny):
+				stats.DeniedCount++
+				stats.SuccessfulDenies++ // Track successful denials
+			default:
+				stats.ErrorCount++
+			}
 
-		// Tool and client stats only cover entries with a tool section; CLI validations have none.
-		if entry.Audit.Tool != nil {
-			toolName := entry.Audit.Tool.PrefixedName
-			if toolName != "" {
-				stats.TopTools[toolName]++
-				uniqueTools[toolName] = true
+			// Tool and client stats only cover entries with a tool section; CLI validations have none.
+			if entry.Audit.Tool != nil {
+				toolName := entry.Audit.Tool.PrefixedName
+				if toolName != "" {
+					stats.TopTools[toolName]++
+					uniqueTools[toolName] = true
 
-				// Use the client field directly
-				if entry.Audit.Tool.Client != "" {
-					stats.TopClients[entry.Audit.Tool.Client]++
-					uniqueClients[entry.Audit.Tool.Client] = true
+					// Use the client field directly
+					if entry.Audit.Tool.Client != "" {
+						stats.TopClients[entry.Audit.Tool.Client]++
+						uniqueClients[entry.Audit.Tool.Client] = true
+					}
 				}
 			}
-		}
 
-		// Track audit_mode and fail_open using the top-level action_reason field
-		// This counts requests (not individual rules) that were affected
-		switch ActionReason(entry.Audit.ActionReason) {
-		case ActionReasonAuditMode:
-			stats.AuditOnlyDenials++
-		case ActionReasonFailOpen:
-			stats.TimeoutFailures++
+			// Track audit_mode and fail_open using the top-level action_reason field
+			// This counts requests (not individual rules) that were affected
+			switch ActionReason(entry.Audit.ActionReason) {
+			case ActionReasonAuditMode:
+				stats.AuditOnlyDenials++
+			case ActionReasonFailOpen:
+				stats.TimeoutFailures++
+			}
 		}
 
 		// Track denied policies from request validation

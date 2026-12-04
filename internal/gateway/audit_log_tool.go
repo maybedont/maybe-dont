@@ -267,7 +267,7 @@ type auditStatus struct {
 var auditStatuses = []auditStatus{
 	{
 		name:        "success",
-		description: "the request was allowed (action=allow), including audit_mode and fail_open passes",
+		description: "the request was allowed (action=allow), including audit_mode and fail_open passes. Also matches async_completion follow-up rows, which repeat the original action of a request that has its own row",
 		matches:     func(e *AuditEntry) bool { return e.Action == string(config.PolicyActionAllow) },
 	},
 	{
@@ -284,7 +284,7 @@ var auditStatuses = []auditStatus{
 	},
 	{
 		name:        "redacted",
-		description: "a response policy redacted the result (action=redact)",
+		description: "a response policy redacted the result (action=redact). Only intercept endpoint response evaluations write this today",
 		matches:     func(e *AuditEntry) bool { return e.Action == string(config.PolicyActionRedact) },
 	},
 }

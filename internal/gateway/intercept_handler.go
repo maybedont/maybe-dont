@@ -706,7 +706,7 @@ func (h *InterceptHandler) writeRequestAuditEntry(
 						AI: completion.AIDetails,
 					},
 					Action:       action,
-					ActionReason: "async_completion",
+					ActionReason: string(ActionReasonAsyncCompletion),
 					DurationMs:   completion.EvaluationMs,
 				}
 			})
@@ -767,7 +767,7 @@ func (h *InterceptHandler) writeResponseAuditEntry(
 						AI: completion.AIDetails,
 					},
 					Action:       action,
-					ActionReason: "async_completion",
+					ActionReason: string(ActionReasonAsyncCompletion),
 					DurationMs:   completion.EvaluationMs,
 				}
 			})

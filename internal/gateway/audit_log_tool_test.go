@@ -906,6 +906,8 @@ type auditLogFixture struct {
 	action       string
 	actionReason string
 	age          time.Duration
+	// requestValidation is optional validation detail, e.g. AI results on an async_completion row.
+	requestValidation *AuditValidationInfo
 }
 
 // writeDirectAuditLog writes fixtures as direct-format JSONL entries, oldest first,
@@ -924,6 +926,7 @@ func writeDirectAuditLog(t *testing.T, fixtures []auditLogFixture) string {
 			Tool:              f.tool,
 			CLI:               f.cli,
 			UpstreamRequest:   UpstreamRequestInfo{RequestID: f.id},
+			RequestValidation: f.requestValidation,
 			Action:            f.action,
 			ActionReason:      f.actionReason,
 		}
