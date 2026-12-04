@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/maybedont/maybe-dont/internal/config"
 	"github.com/maybedont/maybe-dont/internal/gateway"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Test helper functions in ai_executor.go
@@ -612,6 +615,224 @@ func TestAITestRunner_IncludeDisabledPolicies(t *testing.T) {
 		assert.Len(t, result.policyResults, 1, "one policy should have been evaluated")
 		assert.Equal(t, "disabled-resp-rule", result.policyResults[0].policyName)
 	})
+}
+
+// aiModeRule describes one AI rule for the per-rule mode tests and whether the
+// mocked model flags the content for it.
+type aiModeRule struct {
+	name     string
+	action   config.PolicyAction
+	mode     config.PolicyMode
+	triggers bool
+}
+
+// newAIModeMock returns a provider mock that answers each rule's prompt
+// ("Evaluate <name>.") as that rule's triggers field says. Response rules with
+// action redact trigger by returning redacted content, as the gateway expects.
+func newAIModeMock(rules []aiModeRule, phase string) *gateway.MockAIProviderClient {
+	mock := gateway.NewMockAIProviderClient()
+	mock.SetGenerateFunc(func(_ context.Context, req gateway.AIRequest) (gateway.AICompletionResult, error) {
+		var rule aiModeRule
+		for _, r := range rules {
+			if strings.HasPrefix(req.UserPrompt, "Evaluate "+r.name+".") {
+				rule = r
+			}
+		}
+		var payload any
+		switch {
+		case phase == "request":
+			payload = gateway.AIResponse{Allowed: !rule.triggers, Message: rule.name}
+		case rule.triggers && rule.action == config.PolicyActionRedact:
+			payload = gateway.AIResponseEvaluation{Allowed: true, Message: rule.name, RedactedContent: "token is [REDACTED]"}
+		default:
+			payload = gateway.AIResponseEvaluation{Allowed: !rule.triggers, Message: rule.name}
+		}
+		respJSON, _ := json.Marshal(payload)
+		return gateway.AICompletionResult{RawText: string(respJSON), ParsedJSON: json.RawMessage(respJSON)}, nil
+	})
+	return mock
+}
+
+// TestAITestRunner_PerRuleMode verifies that the AI runner applies per-rule mode
+// the way a gateway with phase mode enforce does: an audit_only rule's deny or
+// redact is kept as that policy's decision but leaves the overall decision
+// alone, while rules without a mode (enforce) still decide.
+func TestAITestRunner_PerRuleMode(t *testing.T) {
+	tests := []struct {
+		name                string
+		phase               string
+		rules               []aiModeRule
+		wantDecision        string
+		wantPolicyDecisions map[string]string
+	}{
+		{
+			name:                "request audit_only deny allows",
+			phase:               "request",
+			rules:               []aiModeRule{{"audit-deny", config.PolicyActionDeny, config.PolicyModeAuditOnly, true}},
+			wantDecision:        "allow",
+			wantPolicyDecisions: map[string]string{"audit-deny": "deny"},
+		},
+		{
+			name:  "request audit_only deny with enforced deny denies",
+			phase: "request",
+			rules: []aiModeRule{
+				{"audit-deny", config.PolicyActionDeny, config.PolicyModeAuditOnly, true},
+				{"enforced-deny", config.PolicyActionDeny, "", true},
+			},
+			wantDecision:        "deny",
+			wantPolicyDecisions: map[string]string{"audit-deny": "deny", "enforced-deny": "deny"},
+		},
+		{
+			name:                "request enforced deny denies",
+			phase:               "request",
+			rules:               []aiModeRule{{"enforced-deny", config.PolicyActionDeny, config.PolicyModeEnforce, true}},
+			wantDecision:        "deny",
+			wantPolicyDecisions: map[string]string{"enforced-deny": "deny"},
+		},
+		{
+			name:                "response audit_only deny allows",
+			phase:               "response",
+			rules:               []aiModeRule{{"audit-deny", config.PolicyActionDeny, config.PolicyModeAuditOnly, true}},
+			wantDecision:        "allow",
+			wantPolicyDecisions: map[string]string{"audit-deny": "deny"},
+		},
+		{
+			name:                "response audit_only redact allows",
+			phase:               "response",
+			rules:               []aiModeRule{{"audit-redact", config.PolicyActionRedact, config.PolicyModeAuditOnly, true}},
+			wantDecision:        "allow",
+			wantPolicyDecisions: map[string]string{"audit-redact": "redact"},
+		},
+		{
+			name:  "response audit_only deny with enforced redact redacts",
+			phase: "response",
+			rules: []aiModeRule{
+				{"audit-deny", config.PolicyActionDeny, config.PolicyModeAuditOnly, true},
+				{"enforced-redact", config.PolicyActionRedact, "", true},
+			},
+			wantDecision:        "redact",
+			wantPolicyDecisions: map[string]string{"audit-deny": "deny", "enforced-redact": "redact"},
+		},
+		{
+			name:                "response enforced deny denies",
+			phase:               "response",
+			rules:               []aiModeRule{{"enforced-deny", config.PolicyActionDeny, "", true}},
+			wantDecision:        "deny",
+			wantPolicyDecisions: map[string]string{"enforced-deny": "deny"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runner := &AITestRunner{
+				model:          ModelConfig{Provider: "openai", Model: "test"},
+				providerClient: newAIModeMock(tt.rules, tt.phase),
+				timeoutMs:      30000,
+			}
+			for _, r := range tt.rules {
+				prompt := "Evaluate " + r.name + "."
+				if tt.phase == "request" {
+					runner.policies = append(runner.policies, config.AIPolicy{Name: r.name, Prompt: prompt, Action: r.action, Mode: r.mode})
+				} else {
+					runner.responsePolicies = append(runner.responsePolicies, config.AIResponsePolicy{Name: r.name, Prompt: prompt, Action: r.action, Mode: r.mode})
+				}
+			}
+
+			tc := TestCase{
+				CaseID:  "per-rule-mode",
+				Phase:   tt.phase,
+				Request: RequestConfig{ToolName: "test_tool"},
+			}
+			var result *aiEvalResult
+			var err error
+			if tt.phase == "request" {
+				result, err = runner.evaluateRequestPolicies(context.Background(), tc)
+			} else {
+				tc.Response = &ResponseConfig{Content: []ContentItem{{Type: "text", Text: "token is secret123"}}}
+				result, err = runner.evaluateResponsePolicies(context.Background(), tc)
+			}
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.wantDecision, result.decision, "overall decision")
+			gotPolicyDecisions := make(map[string]string)
+			for _, pr := range result.policyResults {
+				gotPolicyDecisions[pr.policyName] = pr.decision
+			}
+			assert.Equal(t, tt.wantPolicyDecisions, gotPolicyDecisions, "per-policy decisions stay raw")
+		})
+	}
+}
+
+// TestRuleModeTypoFailsLoad verifies that a per-rule mode typo in any of the
+// four rules files fails the test runner at load time, naming the file and
+// giving the same message the gateway gives, instead of silently enforcing.
+func TestRuleModeTypoFailsLoad(t *testing.T) {
+	const wantCore = `invalid policy mode "audit-only" (must be "audit_only" or "enforce")`
+	tests := []struct {
+		name      string
+		rulesFile string
+		rules     string
+		setPath   func(s *Suite, path string)
+		load      func(s *Suite, dir string) error
+	}{
+		{
+			name:      "CEL request rules",
+			rulesFile: "cel_request_rules.yaml",
+			rules:     "rules:\n  - name: typo-rule\n    mcp_expression: tool.name == \"x\"\n    action: deny\n    mode: audit-only\n",
+			setPath:   func(s *Suite, path string) { s.Policies.CELRequestRules = path },
+			load:      loadWithExecutor,
+		},
+		{
+			name:      "CEL response rules",
+			rulesFile: "cel_response_rules.yaml",
+			rules:     "rules:\n  - name: typo-rule\n    expression: response.isError\n    action: deny\n    mode: audit-only\n",
+			setPath:   func(s *Suite, path string) { s.Policies.CELResponseRules = path },
+			load:      loadWithExecutor,
+		},
+		{
+			name:      "AI request rules",
+			rulesFile: "ai_request_rules.yaml",
+			rules:     "rules:\n  - name: typo-rule\n    prompt: \"Is this dangerous?\"\n    action: deny\n    mode: audit-only\n",
+			setPath:   func(s *Suite, path string) { s.Policies.AIRequestRules = path },
+			load:      loadWithAIRunner,
+		},
+		{
+			name:      "AI response rules",
+			rulesFile: "ai_response_rules.yaml",
+			rules:     "rules:\n  - name: typo-rule\n    prompt: \"Does this leak secrets?\"\n    action: deny\n    mode: audit-only\n",
+			setPath:   func(s *Suite, path string) { s.Policies.AIResponseRules = path },
+			load:      loadWithAIRunner,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			rulesPath := filepath.Join(dir, tt.rulesFile)
+			require.NoError(t, os.WriteFile(rulesPath, []byte(tt.rules), 0o644))
+			suite := &Suite{}
+			tt.setPath(suite, "./"+tt.rulesFile)
+
+			err := tt.load(suite, dir)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), wantCore)
+			assert.Contains(t, err.Error(), rulesPath)
+			assert.Contains(t, err.Error(), "rules[0] (typo-rule)")
+		})
+	}
+}
+
+func loadWithExecutor(s *Suite, dir string) error {
+	_, err := NewExecutor(s, nil, dir, false)
+	return err
+}
+
+func loadWithAIRunner(s *Suite, dir string) error {
+	factory := func(ModelConfig) (gateway.AIProviderClient, error) {
+		return gateway.NewMockAIProviderClient(), nil
+	}
+	_, err := NewAITestRunner(ModelConfig{Provider: "openai", Model: "test"}, s, dir, nil, nil, factory, false)
+	return err
 }
 
 // TestResolveEnvVar is in runner_test.go

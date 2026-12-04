@@ -223,6 +223,8 @@ If `redacted_content` is omitted, only the `redact` decision is checked, not the
 
 `deny > redact > allow` — if any policy denies, the overall decision is deny; else if any redacts, it's redact; only allow if every policy allows. `expectations.decision` asserts this final combined decision.
 
+Rule files carry no phase mode, so the runner evaluates every engine as a gateway whose phase mode is `enforce`. A rule's own `mode: audit_only` still applies: its deny or redact is recorded as that policy's decision (so `expectations.policies` can assert it), but it doesn't count toward the overall decision, the same as in the gateway. A rule `mode` other than `audit_only` or `enforce` fails loading with the file path, rule index and name, using the gateway's error text.
+
 ### Field reference
 
 | Field | Required | Description |
