@@ -175,6 +175,9 @@ func (e *CELResponsePolicyEngine) EvaluateResponse(ctx context.Context, req mcp.
 	earlyTerminated := false
 	var redactedContent *string
 	enforcedRuleErrored := false
+	// auditOnlyAction is the most restrictive action an audit_only rule matched
+	// (deny over redact); it is reported but not applied.
+	var auditOnlyAction config.PolicyAction
 
 	// Evaluate each policy in order
 	for _, policy := range e.policies {
@@ -274,6 +277,10 @@ func (e *CELResponsePolicyEngine) EvaluateResponse(ctx context.Context, req mcp.
 				DurationMs: ruleDurationMs,
 			})
 
+			if policy.Mode.IsAuditOnly() {
+				auditOnlyAction = moreRestrictiveAction(auditOnlyAction, policy.Action)
+			}
+
 			switch policy.Action {
 			case config.PolicyActionDeny:
 				// Only affect final decision if mode is enforce (not audit_only)
@@ -349,18 +356,26 @@ func (e *CELResponsePolicyEngine) EvaluateResponse(ctx context.Context, req mcp.
 			results.Message = "Response content redacted by CEL policy"
 		case results.FailedOpen:
 			results.Message = "CEL response evaluation failed, allowing response (fail-open)"
+		case auditOnlyAction != "":
+			results.Message = fmt.Sprintf("CEL response policy would %s but mode is audit_only", auditOnlyAction)
 		default:
 			results.Message = "No CEL response policies matched"
 		}
 	}
 
-	// Set RecommendedAction based on final action (unless fail-open)
+	// Set RecommendedAction based on final action (unless fail-open). When only
+	// audit_only rules matched, the response goes through unchanged and the
+	// recommendation is what they would have done, mirroring the AI response
+	// engine. A fail-open outranks the bypass: the recommendation is unknown.
 	if !results.FailedOpen {
-		switch finalAction {
-		case "deny":
+		switch {
+		case finalAction == "deny":
 			results.RecommendedAction = config.PolicyActionDeny
-		case "redact":
+		case finalAction == "redact":
 			results.RecommendedAction = config.PolicyActionRedact
+		case auditOnlyAction != "":
+			results.AuditModeBypass = true
+			results.RecommendedAction = auditOnlyAction
 		default:
 			results.RecommendedAction = config.PolicyActionAllow
 		}

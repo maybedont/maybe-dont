@@ -416,3 +416,73 @@ func TestGetEntriesForReport_AsyncCompletionRowsNotCountedAsRequests(t *testing.
 		})
 	}
 }
+
+func TestGetEntriesForReport_CountsOutcomesOnce(t *testing.T) {
+	// Tests that every request lands in exactly one of success, denied, redacted
+	// and errors: a redact is neither an allow nor an error, a call that failed
+	// downstream is an error rather than a success, and a fail_open from
+	// response validation counts as a timeout failure.
+	tests := []struct {
+		name            string
+		fixtures        []auditLogFixture
+		wantSuccess     int
+		wantDenied      int
+		wantRedacted    int
+		wantErrors      int
+		wantFailOpen    int
+		wantAuditOnly   int
+		wantSummaryLine string
+	}{
+		{
+			name: "redact",
+			fixtures: []auditLogFixture{
+				{id: "mcp-redact", source: "mcp", tool: fixtureGitHubTool, action: "redact", actionReason: "response_policy"},
+				{id: "intercept-redact", source: "intercept", tool: fixtureGitHubTool, action: "redact"},
+			},
+			wantRedacted:    2,
+			wantSummaryLine: "Success: 0, Denied: 0, Redacted: 2, Errors: 0",
+		},
+		{
+			name: "response fail_open",
+			fixtures: []auditLogFixture{
+				{id: "mcp-failopen", source: "mcp", tool: fixtureGitHubTool, action: "allow", actionReason: "fail_open"},
+			},
+			wantSuccess:     1,
+			wantFailOpen:    1,
+			wantSummaryLine: "Success: 1, Denied: 0, Redacted: 0, Errors: 0",
+		},
+		{
+			name: "downstream errors",
+			fixtures: []auditLogFixture{
+				{id: "mcp-ok", source: "mcp", tool: fixtureGitHubTool, action: "allow"},
+				{id: "mcp-connect", source: "mcp", tool: fixtureGitHubTool, action: "allow", downstreamError: "connect"},
+				{id: "mcp-call-audit", source: "mcp", tool: fixtureGitHubTool, action: "allow", actionReason: "audit_mode", downstreamError: "call"},
+			},
+			wantSuccess:     1,
+			wantErrors:      2,
+			wantAuditOnly:   1,
+			wantSummaryLine: "Success: 1, Denied: 0, Redacted: 0, Errors: 2",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.NativeTools.AuditReport.Enabled = true
+			cfg.NativeTools.AuditReport.MaxEntries = 1000
+			handler := NewNativeToolsHandler(cfg, newTestLogger(t), writeDirectAuditLog(t, tt.fixtures))
+
+			entries, stats, err := handler.getEntriesForReport(context.Background(), "7d")
+			require.NoError(t, err)
+			assert.Equal(t, len(tt.fixtures), stats.TotalRequests)
+			assert.Equal(t, tt.wantSuccess, stats.SuccessCount)
+			assert.Equal(t, tt.wantDenied, stats.DeniedCount)
+			assert.Equal(t, tt.wantRedacted, stats.RedactedCount)
+			assert.Equal(t, tt.wantErrors, stats.ErrorCount)
+			assert.Equal(t, tt.wantFailOpen, stats.TimeoutFailures)
+			assert.Equal(t, tt.wantAuditOnly, stats.AuditOnlyDenials)
+			assert.Equal(t, stats.TotalRequests, stats.SuccessCount+stats.DeniedCount+stats.RedactedCount+stats.ErrorCount,
+				"each request is counted in exactly one outcome")
+			assert.Contains(t, handler.prepareEntrySummary(entries, stats), tt.wantSummaryLine)
+		})
+	}
+}

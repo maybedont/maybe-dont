@@ -905,7 +905,9 @@ type auditLogFixture struct {
 	cli          *AuditCLIInfo
 	action       string
 	actionReason string
-	age          time.Duration
+	// downstreamError is the downstream_error class of a call that couldn't complete.
+	downstreamError string
+	age             time.Duration
 	// requestValidation is optional validation detail, e.g. AI results on an async_completion row.
 	requestValidation *AuditValidationInfo
 }
@@ -929,6 +931,7 @@ func writeDirectAuditLog(t *testing.T, fixtures []auditLogFixture) string {
 			RequestValidation: f.requestValidation,
 			Action:            f.action,
 			ActionReason:      f.actionReason,
+			DownstreamError:   DownstreamErrorClass(f.downstreamError),
 		}
 		line, err := json.Marshal(entry)
 		require.NoError(t, err)
@@ -1090,7 +1093,6 @@ func TestGetAuditLog_RejectsInvalidArguments(t *testing.T) {
 	}{
 		{name: "limit zero", args: map[string]interface{}{"limit": float64(0)}, wantMsg: "limit"},
 		{name: "limit negative", args: map[string]interface{}{"limit": float64(-1)}, wantMsg: "limit"},
-		{name: "status no longer advertised", args: map[string]interface{}{"filter": map[string]interface{}{"status": "error"}}, wantMsg: "status"},
 		{name: "status unknown", args: map[string]interface{}{"filter": map[string]interface{}{"status": "bogus"}}, wantMsg: "status"},
 		{name: "source unknown", args: map[string]interface{}{"filter": map[string]interface{}{"source": "bogus"}}, wantMsg: "source"},
 	}
@@ -1119,6 +1121,9 @@ func TestGetAuditLog_StatusFilterMatchesWrittenEntries(t *testing.T) {
 		{id: "intercept-deny-response", source: "intercept", tool: fixtureGitHubTool, action: "deny", actionReason: "response_policy"},
 		{id: "intercept-redact", source: "intercept", tool: fixtureGitHubTool, action: "redact"},
 		{id: "intercept-async", source: "intercept", tool: fixtureGitHubTool, action: "allow", actionReason: "async_completion"},
+		{id: "mcp-redact", source: "mcp", tool: fixtureGitHubTool, action: "redact", actionReason: "response_policy"},
+		{id: "mcp-connect-error", source: "mcp", tool: fixtureGitHubTool, action: "allow", downstreamError: "connect"},
+		{id: "mcp-call-error-audit", source: "mcp", tool: fixtureGitHubTool, action: "allow", actionReason: "audit_mode", downstreamError: "call"},
 	}
 	auditPath := writeDirectAuditLog(t, fixtures)
 
@@ -1126,7 +1131,8 @@ func TestGetAuditLog_StatusFilterMatchesWrittenEntries(t *testing.T) {
 		"success":         {"intercept-async", "cli-allow", "mcp-allow-failopen", "mcp-allow-audit", "mcp-allow"},
 		"denied":          {"intercept-deny-response", "action-deny", "cli-deny", "mcp-deny-response", "mcp-deny-request"},
 		"response_denied": {"intercept-deny-response", "mcp-deny-response"},
-		"redacted":        {"intercept-redact"},
+		"redacted":        {"mcp-redact", "intercept-redact"},
+		"error":           {"mcp-call-error-audit", "mcp-connect-error"},
 	}
 
 	// Every advertised status value must have a case above.
