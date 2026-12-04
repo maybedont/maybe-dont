@@ -51,8 +51,8 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// newE2EDownstream builds a small MCP server with a tool, a prompt and a
-// resource. Every reply names the downstream so tests can tell which server
+// newE2EDownstream builds a small MCP server with a tool, a prompt, a
+// resource and a resource template. Every reply names the downstream so tests can tell which server
 // actually answered, and echo reports the pass-through header it received.
 func newE2EDownstream(name string) *server.MCPServer {
 	s := server.NewMCPServer("e2e-"+name, "1.0.0",
@@ -74,7 +74,7 @@ func newE2EDownstream(name string) *server.MCPServer {
 			return mcp.NewToolResultText(name + " blocked tool ran"), nil
 		},
 	)
-	s.AddPrompt(mcp.NewPrompt("greet"),
+	s.AddPrompt(mcp.NewPrompt("greet", mcp.WithArgument("name")),
 		func(_ context.Context, _ mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 			return mcp.NewGetPromptResult("greeting", []mcp.PromptMessage{
 				mcp.NewPromptMessage(mcp.RoleUser, mcp.NewTextContent(name+" says hello")),
@@ -88,8 +88,19 @@ func newE2EDownstream(name string) *server.MCPServer {
 			}}, nil
 		},
 	)
+	s.AddResourceTemplate(mcp.NewResourceTemplate(e2eResourceTemplate, "item"),
+		func(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+			return []mcp.ResourceContents{mcp.TextResourceContents{
+				URI: req.Params.URI, MIMEType: "text/plain", Text: name + " item",
+			}}, nil
+		},
+	)
 	return s
 }
+
+// e2eResourceTemplate is the e2e downstream's resource template. Its token
+// query parameter stands in for a credential an agent puts in a URI.
+const e2eResourceTemplate = "test://items/{id}{?token}"
 
 // e2eGateway is a running gateway plus where to reach it and its audit log.
 type e2eGateway struct {
@@ -119,6 +130,9 @@ type e2eGatewayOptions struct {
 	// extraConfig is appended as top-level YAML, e.g. response_validation
 	// or validation.ai blocks.
 	extraConfig string
+	// audit is extra YAML under the audit block, indented two spaces, e.g.
+	// "  include_argument_values: false\n".
+	audit string
 	// files are extra files, such as rule files, written to the config dir.
 	files map[string]string
 	// beforeStart runs after the gateway is built and before it starts, so
@@ -166,12 +180,12 @@ logger:
   level: error
 audit:
   path: maybedont-audit.log
-%s%s
+%s%s%s
 native_tools:
   audit_report:
     enabled: false
 downstream_mcp_servers:
-%s`, addr, requestValidation, opts.extraConfig, opts.downstreams)
+%s`, addr, opts.audit, requestValidation, opts.extraConfig, opts.downstreams)
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "maybe-dont.yaml"), []byte(cfgYAML), 0o600))
 
 	viper.Reset()

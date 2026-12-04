@@ -436,8 +436,9 @@ const e2eAuditOnlyEchoRequestRule = `request_validation:
 // as well as request validation, and that plain allows, request denies and
 // response denies keep exactly the top-level fields they had before.
 func TestE2E_ResponseValidationReachesTopLevelAuditFields(t *testing.T) {
-	// The fields every MCP entry had before; regression cases must match them exactly.
-	baseKeys := []string{"source", "validation_started", "created_at", "tool", "upstream_request", "action", "duration_ms", "total_blocked_ms"}
+	// The fields every MCP tool call entry has (method was added with prompt
+	// and resource auditing); regression cases must match them exactly.
+	baseKeys := []string{"source", "method", "validation_started", "created_at", "tool", "upstream_request", "action", "duration_ms", "total_blocked_ms"}
 
 	// The audit_only AI response rule answers deny at once; the enforced one
 	// allows after a delay, so the engine waits and sees the audit_only deny.

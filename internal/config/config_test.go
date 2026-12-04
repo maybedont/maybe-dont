@@ -2214,7 +2214,8 @@ func TestParseDownstreamServersFromEnv(t *testing.T) {
 		})
 		defer cleanup()
 
-		servers := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		servers, err := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		require.NoError(t, err)
 		require.Len(t, servers, 1)
 		require.Equal(t, "http", servers["github"].Type)
 		require.Equal(t, "https://api.github.com/mcp/", servers["github"].URL)
@@ -2227,7 +2228,8 @@ func TestParseDownstreamServersFromEnv(t *testing.T) {
 		})
 		defer cleanup()
 
-		servers := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		servers, err := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		require.NoError(t, err)
 		require.Len(t, servers, 1)
 		require.Equal(t, "http", servers["aws-docs"].Type)
 		require.Equal(t, "https://aws.example.com/", servers["aws-docs"].URL)
@@ -2242,7 +2244,8 @@ func TestParseDownstreamServersFromEnv(t *testing.T) {
 		})
 		defer cleanup()
 
-		servers := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		servers, err := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		require.NoError(t, err)
 		require.Len(t, servers, 1)
 		require.True(t, servers["github"].Auth.PassThrough.Enabled)
 		require.Len(t, servers["github"].Auth.PassThrough.Headers, 1)
@@ -2264,7 +2267,8 @@ func TestParseDownstreamServersFromEnv(t *testing.T) {
 		})
 		defer cleanup()
 
-		servers := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		servers, err := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		require.NoError(t, err)
 		require.Len(t, servers, 1)
 		require.True(t, servers["github"].Auth.PassThrough.Enabled)
 		require.Len(t, servers["github"].Auth.PassThrough.Headers, 2)
@@ -2283,7 +2287,8 @@ func TestParseDownstreamServersFromEnv(t *testing.T) {
 		})
 		defer cleanup()
 
-		servers := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		servers, err := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		require.NoError(t, err)
 		require.Len(t, servers, 1)
 		require.Equal(t, "stdio", servers["local"].Type)
 		require.Equal(t, "/usr/local/bin/mcp-server", servers["local"].Command)
@@ -2299,7 +2304,8 @@ func TestParseDownstreamServersFromEnv(t *testing.T) {
 		})
 		defer cleanup()
 
-		servers := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		servers, err := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		require.NoError(t, err)
 		require.Len(t, servers, 2)
 		require.Equal(t, "http", servers["github"].Type)
 		require.Equal(t, "stdio", servers["local"].Type)
@@ -2318,7 +2324,8 @@ func TestParseDownstreamServersFromEnv(t *testing.T) {
 		})
 		defer cleanup()
 
-		servers := parseDownstreamServersFromEnv(existing, "MAYBE_DONT")
+		servers, err := parseDownstreamServersFromEnv(existing, "MAYBE_DONT")
+		require.NoError(t, err)
 		require.Len(t, servers, 1)
 		require.Equal(t, "http", servers["github"].Type)                // Unchanged
 		require.Equal(t, "https://new-url.com/", servers["github"].URL) // Overridden
@@ -2333,7 +2340,8 @@ func TestParseDownstreamServersFromEnv(t *testing.T) {
 		})
 		defer cleanup()
 
-		servers := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		servers, err := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		require.NoError(t, err)
 		require.Len(t, servers, 1)
 		require.Equal(t, "secret123", servers["api"].HTTPConfig.Headers["X_API_KEY"])
 		require.Equal(t, "my-client", servers["api"].HTTPConfig.Headers["X_CLIENT_ID"])
@@ -2349,7 +2357,8 @@ func TestParseDownstreamServersFromEnv(t *testing.T) {
 		})
 		defer cleanup()
 
-		servers := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		servers, err := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		require.NoError(t, err)
 		require.Len(t, servers, 2)
 		require.True(t, servers["vendor"].AllowCrossOriginRedirects)
 		require.False(t, servers["other"].AllowCrossOriginRedirects, "must default to false")
@@ -2364,7 +2373,8 @@ func TestParseDownstreamServersFromEnv(t *testing.T) {
 		})
 		defer cleanup()
 
-		servers := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		servers, err := parseDownstreamServersFromEnv(nil, "MAYBE_DONT")
+		require.NoError(t, err)
 		require.Len(t, servers, 1)
 		require.Equal(t, 5000, servers["test"].StartupTimeoutMs)
 		require.Equal(t, 3, servers["test"].InitializationRetries)
@@ -4171,6 +4181,133 @@ native_tools:
 				return
 			}
 			require.NoError(t, err)
+		})
+	}
+}
+
+// TestLoadConfig_ExposePromptsAndResources verifies the per-server
+// expose_prompts and expose_resources fields: both default to true, a YAML
+// false is kept, and the MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_<NAME>_EXPOSE_*
+// env vars override the YAML in either direction.
+func TestLoadConfig_ExposePromptsAndResources(t *testing.T) {
+	configContent := `
+downstream_mcp_servers:
+  closed:
+    type: http
+    url: "https://closed.example/mcp"
+    expose_prompts: false
+    expose_resources: false
+  open:
+    type: http
+    url: "https://open.example/mcp"
+
+request_validation:
+  cel:
+    enabled: false
+  ai:
+    enabled: false
+
+native_tools:
+  audit_report:
+    enabled: false
+`
+	tests := []struct {
+		name          string
+		env           map[string]string
+		server        string
+		wantPrompts   bool
+		wantResources bool
+	}{
+		{name: "defaults to true", server: "open", wantPrompts: true, wantResources: true},
+		{name: "yaml false is kept", server: "closed", wantPrompts: false, wantResources: false},
+		{
+			name: "env var turns off a server left at the default",
+			env: map[string]string{
+				"MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_OPEN_EXPOSE_PROMPTS":   "false",
+				"MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_OPEN_EXPOSE_RESOURCES": "false",
+			},
+			server: "open", wantPrompts: false, wantResources: false,
+		},
+		{
+			name:   "env var turns one back on over a yaml false",
+			env:    map[string]string{"MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_CLOSED_EXPOSE_RESOURCES": "true"},
+			server: "closed", wantPrompts: false, wantResources: true,
+		},
+		{
+			name:   "env-only server defaults to true",
+			env:    map[string]string{"MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_ENVONLY_TYPE": "http", "MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_ENVONLY_URL": "https://env.example/mcp"},
+			server: "envonly", wantPrompts: true, wantResources: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			tmpDir := t.TempDir()
+			require.NoError(t, os.WriteFile(tmpDir+"/maybe-dont.yaml", []byte(configContent), 0o644))
+
+			cfg, err := LoadConfig(tmpDir, "")
+			require.NoError(t, err)
+			require.Contains(t, cfg.DownstreamMCPServers, tt.server)
+			server := cfg.DownstreamMCPServers[tt.server]
+			require.NotNil(t, server.ExposePrompts, "the default must be filled in at load")
+			require.NotNil(t, server.ExposeResources, "the default must be filled in at load")
+			require.Equal(t, tt.wantPrompts, server.ExposesPrompts())
+			require.Equal(t, tt.wantResources, server.ExposesResources())
+		})
+	}
+}
+
+// TestLoadConfig_ExposeEnvVarInvalid verifies that an expose_prompts or
+// expose_resources env var that isn't a boolean fails config loading instead
+// of silently leaving prompts or resources exposed.
+func TestLoadConfig_ExposeEnvVarInvalid(t *testing.T) {
+	tests := []struct {
+		name string
+		key  string
+	}{
+		{name: "expose_prompts", key: "MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_REMOTE_EXPOSE_PROMPTS"},
+		{name: "expose_resources", key: "MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_REMOTE_EXPOSE_RESOURCES"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			t.Setenv("MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_REMOTE_TYPE", "http")
+			t.Setenv("MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_REMOTE_URL", "https://remote.example/mcp")
+			t.Setenv("MAYBE_DONT_REQUEST_VALIDATION_CEL_ENABLED", "false")
+			t.Setenv("MAYBE_DONT_REQUEST_VALIDATION_AI_ENABLED", "false")
+			t.Setenv("MAYBE_DONT_NATIVE_TOOLS_AUDIT_REPORT_ENABLED", "false")
+			t.Setenv(tt.key, "nope")
+
+			_, err := LoadConfig(t.TempDir(), "")
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tt.key)
+		})
+	}
+}
+
+// TestClientConfig_ExposeAccessorsDefaultTrue verifies that a ClientConfig
+// built without LoadConfig (nil fields) exposes prompts and resources, so
+// callers that skip loading keep today's behavior.
+func TestClientConfig_ExposeAccessorsDefaultTrue(t *testing.T) {
+	f := false
+	tests := []struct {
+		name          string
+		cfg           ClientConfig
+		wantPrompts   bool
+		wantResources bool
+	}{
+		{name: "nil fields", cfg: ClientConfig{}, wantPrompts: true, wantResources: true},
+		{name: "explicit false", cfg: ClientConfig{ExposePrompts: &f, ExposeResources: &f}, wantPrompts: false, wantResources: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.wantPrompts, tt.cfg.ExposesPrompts())
+			require.Equal(t, tt.wantResources, tt.cfg.ExposesResources())
 		})
 	}
 }
