@@ -284,9 +284,12 @@ func (g *Gateway) onRequestInitialization(ctx context.Context, id any, message a
 	// Session doesn't exist in our SessionManager, but the tool belongs to a
 	// configured downstream client. This means the AI agent is using a stale
 	// session (e.g., from before a server restart).
+	// toolName is a resource URI for resources/read, which can carry a token,
+	// so the log only ever gets the redacted form. A tool or prompt name has
+	// no query string or userinfo and is logged unchanged.
 	g.logger.Debug(ctx, "Stale session detected for downstream tool call",
 		zap.String("session_id", sessionID),
-		zap.String("tool_name", toolName),
+		zap.String("tool_name", redactResourceURI(toolName)),
 		zap.String("client_prefix", clientName))
 
 	return &SessionExpiredError{

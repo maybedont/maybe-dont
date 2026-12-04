@@ -1070,27 +1070,51 @@ func (g *Gateway) auditPromptArguments(args map[string]string) map[string]interf
 }
 
 // redactResourceURI returns uri without query string, fragment or userinfo,
-// the parts where a templated URI carries tokens, for audit entries when
-// include_argument_values is false. It works on the string rather than
-// url.Parse because resource URIs use arbitrary schemes and need not parse.
-// The path is kept: it identifies the resource, though a template that puts a
-// secret in the path still records it.
+// the parts where a templated URI carries tokens. Audit entries use it when
+// include_argument_values is false, and logs always use it. It works on the
+// string rather than url.Parse because resource URIs use arbitrary schemes and
+// need not parse.
+//
+// An '@' that could be misplaced userinfo also drops what holds it: the whole
+// path when a path segment has one after its first character (as in
+// "https://user/name:token@host/x"), or everything after the scheme of an
+// opaque URI ("mailto:user:token@host"). Other path segments are kept
+// verbatim: they identify the resource, though a template that puts a secret
+// in the path still records it.
+//
+// TODO: replace with an exported any-scheme helper in internal/redact once
+// #181 lands (not redact.URL, which blanks non-http URIs).
 func redactResourceURI(uri string) string {
 	if i := strings.IndexAny(uri, "?#"); i >= 0 {
 		uri = uri[:i]
 	}
 	scheme, rest, hasAuthority := strings.Cut(uri, "://")
 	if !hasAuthority {
+		if opaqueScheme, _, hasScheme := strings.Cut(uri, ":"); hasScheme && strings.Contains(uri, "@") {
+			return opaqueScheme + ":"
+		}
 		return uri
 	}
 	authority, path, hasPath := strings.Cut(rest, "/")
 	if at := strings.LastIndex(authority, "@"); at >= 0 {
 		authority = authority[at+1:]
 	}
-	if hasPath {
-		return scheme + "://" + authority + "/" + path
+	if !hasPath || pathHasEmbeddedAt(path) {
+		return scheme + "://" + authority
 	}
-	return scheme + "://" + authority
+	return scheme + "://" + authority + "/" + path
+}
+
+// pathHasEmbeddedAt reports whether a path segment has an '@' after its first
+// character, which could be userinfo that landed in the path. A leading '@'
+// (as in "@scope/pkg") is ordinary.
+func pathHasEmbeddedAt(path string) bool {
+	for _, segment := range strings.Split(path, "/") {
+		if strings.Contains(segment[min(1, len(segment)):], "@") {
+			return true
+		}
+	}
+	return false
 }
 
 // DiscoverPassThroughTools implements PassThroughDiscoveryProvider interface.
