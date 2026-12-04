@@ -3,6 +3,7 @@ package gateway
 import (
 	"regexp"
 	"strings"
+	"unicode"
 
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
@@ -22,9 +23,30 @@ const (
 // what was run without recording free-form positional values.
 const maxKeptSubcommands = 3
 
+// minLongDigitWordLen is the length at which a subcommand-shaped word that
+// holds a digit is treated as a key (hex, base32) rather than a subcommand.
+// Short ones like "ec2", "s3" and "v2" are still kept.
+const minLongDigitWordLen = 16
+
+// credentialVerbs are subcommand words that are commonly followed by a secret
+// ("vault login <token>", "mysqladmin password <pw>"). Once one is kept, no
+// further words are kept as subcommands.
+var credentialVerbs = map[string]bool{
+	"auth":      true,
+	"authtoken": true,
+	"key":       true,
+	"login":     true,
+	"passwd":    true,
+	"password":  true,
+	"secret":    true,
+	"token":     true,
+	"unlock":    true,
+}
+
 var (
-	// subcommandWord matches words that look like a subcommand. Secrets rarely
-	// fit this shape: tokens have digits up front, uppercase, '_' or symbols.
+	// subcommandWord matches words that look like a subcommand. Most tokens
+	// don't fit this shape (they start with a digit or hold uppercase, '_' or
+	// symbols); isSubcommandWord also rejects long lowercase hex keys.
 	subcommandWord = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 
 	// envAssignmentWord matches a shell "NAME=value" prefix such as
@@ -44,16 +66,22 @@ const unsafeCommandChars = `"'[=`
 // maskCLIArgv returns the command and arguments of argv with every argument
 // value removed, for audit entries and logs that must not hold secrets.
 //
-// The masking is positional, not secret-detecting, so it can't miss a secret
-// that doesn't look like one:
+// The masking is mostly positional: every value is masked except a short
+// leading subcommand path, which is kept so the audit log shows what was run.
 //   - Leading NAME=value words become "[env]" and the next word is the command.
 //     A command word containing a quote, '[' or '=' becomes "[command]".
 //   - Up to three leading lowercase subcommand words are kept ("gh pr merge").
+//     Keeping stops after a credential verb ("vault login") and at a long word
+//     holding a digit, which is more likely a key than a subcommand.
 //   - Every later positional becomes "[value]".
 //   - "--flag=v" becomes "--flag=[value]"; "-xVALUE" becomes "-x[value]", so
 //     combined boolean flags like "-rf" lose their tail ("-r[value]").
 //   - The word after "-x" or "--flag" is always masked, even if it starts with
 //     a dash, which over-masks the next word after a boolean flag.
+//
+// The subcommand rule is the one place a secret can survive: a short lowercase
+// secret in a subcommand slot of a command with no credential verb before it
+// ("sometool hunter2") is kept.
 //
 // The masked "[env]" markers are returned at the start of the arguments so
 // cli.command is always the real command word.
@@ -72,9 +100,13 @@ func maskCLIArgv(argv []string) (command string, args []string) {
 	}
 	i++
 
-	for kept := 0; i < len(argv) && kept < maxKeptSubcommands && subcommandWord.MatchString(argv[i]); i++ {
+	for kept := 0; i < len(argv) && kept < maxKeptSubcommands && isSubcommandWord(argv[i]); i++ {
 		args = append(args, argv[i])
 		kept++
+		if credentialVerbs[argv[i]] {
+			i++
+			break
+		}
 	}
 
 	valueExpected := false
@@ -106,14 +138,34 @@ func maskCLIArgv(argv []string) (command string, args []string) {
 	return command, args
 }
 
+// isSubcommandWord reports whether word may be kept as a subcommand.
+func isSubcommandWord(word string) bool {
+	if !subcommandWord.MatchString(word) {
+		return false
+	}
+	return len(word) < minLongDigitWordLen || !strings.ContainsAny(word, "0123456789")
+}
+
 // maskCLIRequest masks a CLI request for logging. Requests from the intercept
 // path are masked from the raw shell string, since their Command and Arguments
 // come from a whitespace split that can cut a quoted value in half.
+//
+// A direct API caller may put a whole command line in Command
+// ("gh auth login --with-token ..."). Masking that as one command word would
+// record it verbatim, so a Command holding whitespace is parsed as a shell
+// string and any Arguments are appended to its words.
 func maskCLIRequest(req *CLIValidationRequest) (command string, args []string) {
 	if req.rawShell != "" {
 		return maskShellCommand(req.rawShell)
 	}
-	return maskCLIArgv(append([]string{req.Command}, req.Arguments...))
+	if !strings.ContainsFunc(req.Command, unicode.IsSpace) {
+		return maskCLIArgv(append([]string{req.Command}, req.Arguments...))
+	}
+	argv, fallbackCommand, ok := shellArgv(req.Command)
+	if !ok {
+		return fallbackCommand, []string{}
+	}
+	return maskCLIArgv(append(argv, req.Arguments...))
 }
 
 // maskShellCommand masks a raw shell command string for audit entries.
@@ -130,15 +182,25 @@ func maskCLIRequest(req *CLIValidationRequest) (command string, args []string) {
 // whitespace-split view from parseShellCommand; issue #177 tracks moving CEL
 // evaluation to real shell parsing.
 func maskShellCommand(commandStr string) (command string, args []string) {
+	argv, fallbackCommand, ok := shellArgv(commandStr)
+	if !ok {
+		return fallbackCommand, []string{}
+	}
+	return maskCLIArgv(argv)
+}
+
+// shellArgv parses commandStr and returns its unquoted words when it is a
+// single simple command. Otherwise ok is false and fallbackCommand is the only
+// part of it that is safe to record (see maskShellCommand).
+func shellArgv(commandStr string) (argv []string, fallbackCommand string, ok bool) {
 	file, err := syntax.NewParser().Parse(strings.NewReader(commandStr), "")
 	if err != nil {
-		return firstWordOfUnparsed(commandStr), []string{}
+		return nil, firstWordOfUnparsed(commandStr), false
 	}
-
 	if argv, ok := simpleCommandArgv(file); ok {
-		return maskCLIArgv(argv)
+		return argv, "", true
 	}
-	return firstCommandWord(file), []string{}
+	return nil, firstCommandWord(file), false
 }
 
 // simpleCommandArgv returns the unquoted words of file when it is exactly one
