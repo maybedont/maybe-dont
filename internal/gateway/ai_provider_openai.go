@@ -23,6 +23,7 @@ type openAIProvider struct {
 	headers     map[string]string
 	queryParams map[string]string
 	httpClient  *http.Client
+	secrets     redact.Secrets // configured credentials removed from error text
 	info        AIProviderInfo
 }
 
@@ -47,6 +48,7 @@ func newOpenAIProvider(cfg *config.Config) AIProviderClient {
 		headers:     aiCfg.Headers,
 		queryParams: aiCfg.QueryParams,
 		httpClient:  &http.Client{},
+		secrets:     newProviderSecrets(cfg),
 		info: AIProviderInfo{
 			Provider:     ProviderOpenAI,
 			Model:        aiCfg.Model,
@@ -83,7 +85,7 @@ func (p *openAIProvider) doGenerate(ctx context.Context, req AIRequest) (AICompl
 			Category:  ErrCategoryInvalidRequest,
 			Message:   "failed to create HTTP request",
 			Retryable: false,
-			Cause:     redact.Error(err),
+			Cause:     p.secrets.Error(err),
 		}
 	}
 
@@ -108,7 +110,7 @@ func (p *openAIProvider) doGenerate(ctx context.Context, req AIRequest) (AICompl
 	// Execute request
 	resp, err := p.httpClient.Do(httpReq)
 	if err != nil {
-		return AICompletionResult{}, 0, newProviderRequestError("OpenAI", err)
+		return AICompletionResult{}, 0, newProviderRequestError("OpenAI", err, p.secrets)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -119,7 +121,7 @@ func (p *openAIProvider) doGenerate(ctx context.Context, req AIRequest) (AICompl
 			Category:  ErrCategoryAPIError,
 			Message:   "failed to read response body",
 			Retryable: false,
-			Cause:     redact.Error(err),
+			Cause:     p.secrets.Error(err),
 		}
 	}
 
@@ -129,7 +131,7 @@ func (p *openAIProvider) doGenerate(ctx context.Context, req AIRequest) (AICompl
 	// Check for error response
 	if resp.StatusCode != http.StatusOK {
 		result := AICompletionResult{RateLimitInfo: rateLimitInfo}
-		return result, resp.StatusCode, newProviderStatusError(resp.StatusCode, respBody)
+		return result, resp.StatusCode, newProviderStatusError(resp.StatusCode, respBody, p.secrets)
 	}
 
 	// Parse response body

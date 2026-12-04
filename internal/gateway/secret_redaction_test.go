@@ -238,3 +238,88 @@ func TestGenerateAuditReport_ProviderErrorRedacted(t *testing.T) {
 		})
 	}
 }
+
+// TestAIProviderStatusErrorConfiguredSecretsRedacted verifies that a provider
+// error body echoing the configured api_key or a query_params value in a form
+// no pattern recognizes (an Azure-style "api-key: <hex>" header echo, a bare
+// value) still has them removed, because the provider strips its configured
+// secrets verbatim.
+func TestAIProviderStatusErrorConfiguredSecretsRedacted(t *testing.T) {
+	const hexKey = "0123456789abcdef0123456789abcdef"
+	const queryValue = "FAKEQUERYVALUE0123"
+	providers := []string{ProviderOpenAI, ProviderOpenAICompatible, ProviderAnthropic}
+	bodies := []struct {
+		name string
+		body string
+	}{
+		{"api-key header echo", "request headers: api-key: " + hexKey},
+		{"x-api-key header echo", "x-api-key: " + hexKey},
+		{"bare query param value", "unknown signature " + queryValue},
+	}
+
+	for _, provider := range providers {
+		for _, b := range bodies {
+			t.Run(provider+" "+b.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(b.body))
+				}))
+				defer server.Close()
+
+				cfg := &config.Config{}
+				cfg.Validation.AI.Provider = provider
+				cfg.Validation.AI.Endpoint = server.URL
+				cfg.Validation.AI.APIKey = hexKey
+				cfg.Validation.AI.QueryParams = map[string]string{"sig": queryValue, "api-version": "2024"}
+				cfg.Validation.AI.Model = "test-model"
+
+				_, err := NewAIProviderClient(cfg).Generate(context.Background(), AIRequest{UserPrompt: "test"})
+				require.Error(t, err)
+				for _, secret := range []string{hexKey, queryValue} {
+					assert.NotContains(t, err.Error(), secret)
+					assert.NotContains(t, formatAuditError(classifyProviderError(err), err), secret)
+				}
+			})
+		}
+	}
+}
+
+// TestAIResponseEngineErrorMessageRedacted verifies that when the AI provider
+// fails during response validation, the rule result's message, which goes to
+// the audit log, has credentials from the error text removed.
+func TestAIResponseEngineErrorMessageRedacted(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"bearer token", errors.New("proxy said: Authorization: Bearer " + fakeSecret)},
+		{"url with query", errors.New(`Post "https://h/v1?api-key=` + fakeSecret + `": EOF`)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockClient := NewMockAIProviderClient()
+			mockClient.SetError(tt.err)
+			engine := &AIResponsePolicyEngine{
+				cfg:                 createTestResponseConfig(),
+				maxRuleEvaluationMs: 30000,
+				providerClient:      mockClient,
+			}
+			require.NoError(t, InitAIResponsePolicyEngine(context.Background(), newTestLogger(t), engine))
+			require.NoError(t, engine.LoadPolicies([]config.AIResponsePolicy{
+				{Name: "deny-rule", Prompt: "Deny check", Action: config.PolicyActionDeny},
+			}, config.PolicyModeEnforce))
+
+			toolResult := &mcp.CallToolResult{Content: []mcp.Content{mcp.TextContent{Type: "text", Text: "content"}}}
+			results, err := engine.EvaluateResponse(context.Background(), createTestToolRequest("test_tool"), toolResult, nil)
+			require.NoError(t, err)
+			require.NotEmpty(t, results.Results)
+			for _, r := range results.Results {
+				assert.Contains(t, r.Message, "Failed to evaluate response policy")
+				assert.NotContains(t, r.Message, fakeSecret)
+				assert.NotContains(t, r.Error, fakeSecret)
+			}
+			assert.NotContains(t, results.Message, fakeSecret)
+		})
+	}
+}
