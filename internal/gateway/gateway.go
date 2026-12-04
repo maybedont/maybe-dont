@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -38,8 +39,8 @@ func (e *SessionExpiredError) Error() string {
 
 // IsSessionExpiredError checks if an error is a SessionExpiredError
 func IsSessionExpiredError(err error) bool {
-	_, ok := err.(*SessionExpiredError)
-	return ok
+	var expired *SessionExpiredError
+	return errors.As(err, &expired)
 }
 
 // Gateway represents an MCP security gateway instance
@@ -413,7 +414,10 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 	// Create context with blocking budget for validation handlers
 	validationCtx := WithBlockingBudget(ctx, blockingBudget)
 
-	// Helper to write audit log - handles both sync and async cases
+	// writeAuditLog writes the entry for this call. It is deferred so every
+	// return from here on, including a call that passes policy but fails before
+	// or at the downstream, writes exactly one entry and still collects any
+	// audit_only AI results through FinalizeAsync.
 	writeAuditLog := func() {
 		// Calculate total blocked time = validation blocking + tool call duration
 		toolDuration := int64(0)
@@ -463,6 +467,7 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 			}
 		}
 	}
+	defer writeAuditLog()
 
 	// Validate request through the chain (timing is captured per-policy)
 	g.logger.Debug(ctx, "Starting tool call validation",
@@ -470,13 +475,10 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 		zap.String("tool", req.Params.Name),
 		zap.String("client", clientName),
 	)
-	validationResults, err := g.ValidateToolCall(validationCtx, req)
-	if err != nil {
-		// Validation error - don't write audit log (infrastructure error)
-		return nil, fmt.Errorf("request validation failed: %v", err)
-	}
+	validationResults, validationErr := g.ValidateToolCall(validationCtx, req)
 
-	// Extract validation results by policy type and populate audit context
+	// Extract validation results by policy type and populate audit context.
+	// On a chain error these are the results of the handlers that succeeded.
 	g.populateRequestValidationAudit(audit, validationResults)
 
 	// Determine if validation passed
@@ -492,11 +494,20 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 		validationResults.Message = "All policies passed, maybe do."
 	}
 
-	// If validation failed, set audit actions and write
 	if !validationResults.Allowed {
 		audit.SetActions(string(config.PolicyActionDeny), string(config.PolicyActionDeny), ActionReasonRequestPolicy)
-		writeAuditLog()
+	} else {
+		audit.SetActions(deriveAllowedAuditActions(validationResults, nil))
+	}
 
+	if validationErr != nil {
+		// The call is never sent downstream. Partial results above still say
+		// what policy decided; downstream_error says why the call stopped.
+		audit.SetDownstreamError(DownstreamErrorValidation)
+		return nil, fmt.Errorf("request validation failed: %v", validationErr)
+	}
+
+	if !validationResults.Allowed {
 		g.logger.Info(ctx, "Tool call denied by request validation",
 			zap.String("session_id", sessionID),
 			zap.String("tool", req.Params.Name),
@@ -515,6 +526,7 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 
 	// Check if we have a valid session
 	if !hasSession {
+		audit.SetDownstreamError(DownstreamErrorSessionExpired)
 		// No session - return a helpful error for AI agents
 		return nil, &SessionExpiredError{
 			SessionID: "",
@@ -525,6 +537,11 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 	// Get the appropriate client for this session
 	clientInfo, err := g.getOrConnectSessionClient(ctx, sessionID, clientName)
 	if err != nil {
+		if IsSessionExpiredError(err) {
+			audit.SetDownstreamError(DownstreamErrorSessionExpired)
+		} else {
+			audit.SetDownstreamError(DownstreamErrorConnect)
+		}
 		// Every error from getOrConnectSessionClient is safe for the agent
 		// and says what failed, session expiry included, so it passes
 		// through unwrapped.
@@ -538,20 +555,19 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 	// Call the tool on the appropriate client with timing
 	toolCallStart := time.Now()
 	result, err := clientInfo.Client.CallTool(ctx, originalReq)
-	toolCallDuration := time.Since(toolCallStart).Milliseconds()
+	audit.SetToolDuration(time.Since(toolCallStart).Milliseconds())
 
 	if err != nil {
-		// Tool execution error - infrastructure error, skip audit
+		audit.SetDownstreamError(DownstreamErrorCall)
 		return nil, g.downstreamCallError(ctx, sessionID, clientName, clientInfo.Config, "tools/call", fmt.Errorf("tool call failed: %w", err))
 	}
-
-	// Record tool call duration
-	audit.SetRequestDuration(toolCallDuration)
 
 	// Validate response through the response validation chain (timing is captured per-policy)
 	// Use validationCtx to share the blocking budget with response validation
 	// Skip validation for empty responses — there is nothing for the AI to evaluate.
 	// Guard condition mirrored in TestResponseValidationSkipsEmptyContent (response_validation_test.go)
+	// responseOutcome stays nil when response validation doesn't run.
+	var responseOutcome *ResponseValidationResults
 	if g.responseValidationChain != nil && len(result.Content) > 0 {
 		g.logger.Debug(ctx, "Starting response validation",
 			zap.String("session_id", sessionID),
@@ -559,6 +575,7 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 			zap.String("client", clientName),
 		)
 		responseValidationResults, respErr := g.responseValidationChain.Handle(validationCtx, req, result)
+		responseOutcome = &responseValidationResults
 
 		if respErr != nil {
 			g.logger.Error(ctx, "Response validation error",
@@ -566,7 +583,11 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 				zap.String("tool", req.Params.Name),
 				zap.String("client", clientName),
 				zap.Error(respErr))
-			// Continue even if response validation has errors
+			// Continue even if response validation has errors; the response
+			// goes through unvalidated, which is a fail-open.
+			if responseValidationResults.Allowed {
+				responseValidationResults.FailedOpen = true
+			}
 		}
 
 		// Populate response validation audit
@@ -575,7 +596,6 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 		// If response validation denied the response
 		if !responseValidationResults.Allowed {
 			audit.SetActions(string(config.PolicyActionDeny), string(config.PolicyActionDeny), ActionReasonResponsePolicy)
-			writeAuditLog()
 
 			g.logger.Info(ctx, "Tool call denied by response validation",
 				zap.String("session_id", sessionID),
@@ -655,23 +675,54 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 	}
 	result.Meta.AdditionalFields["validation_summary"] = validationSummary
 
-	// Success - set actions and write audit log
-	// Determine action reason based on validation results
-	var actionReason ActionReason
-	var recommendedAction string
-	if validationResults.FailedOpen {
-		actionReason = ActionReasonFailOpen
-		recommendedAction = "" // Unknown - omit from audit log
-	} else if validationResults.AuditModeBypass {
-		actionReason = ActionReasonAuditMode
-		recommendedAction = string(validationResults.RecommendedAction)
-	} else {
-		recommendedAction = string(config.PolicyActionAllow)
-	}
-	audit.SetActions(recommendedAction, string(config.PolicyActionAllow), actionReason)
-	writeAuditLog()
+	// Success - the deferred write records the outcome of both phases
+	audit.SetActions(deriveAllowedAuditActions(validationResults, responseOutcome))
 
 	return result, nil
+}
+
+// deriveAllowedAuditActions returns the top-level recommended_action, action and
+// action_reason for a tool call that neither phase denied. response is nil when
+// response validation did not run.
+//
+// A redact is what the agent got, so it decides the action and the reason.
+// Otherwise fail_open outranks audit_mode in either phase, as in
+// DeriveAuditActionReason. The recommendation is what full enforcement would
+// have done: unknown after a fail-open, deny for an audit_only request deny,
+// then the response phase's redact or audit_only recommendation.
+func deriveAllowedAuditActions(request ValidationResults, response *ResponseValidationResults) (recommended, action string, reason ActionReason) {
+	var resp ResponseValidationResults
+	if response != nil {
+		resp = *response
+	}
+	redacted := resp.RedactedContent != nil
+	failedOpen := request.FailedOpen || resp.FailedOpen
+	auditModeBypass := request.AuditModeBypass || resp.AuditModeBypass
+
+	switch {
+	case failedOpen:
+		recommended = "" // Unknown - omit from audit log
+	case request.AuditModeBypass:
+		recommended = string(request.RecommendedAction)
+	case redacted:
+		recommended = string(config.PolicyActionRedact)
+	case resp.AuditModeBypass:
+		recommended = string(resp.RecommendedAction)
+	default:
+		recommended = string(config.PolicyActionAllow)
+	}
+
+	action = string(config.PolicyActionAllow)
+	switch {
+	case redacted:
+		action = string(config.PolicyActionRedact)
+		reason = ActionReasonResponsePolicy
+	case failedOpen:
+		reason = ActionReasonFailOpen
+	case auditModeBypass:
+		reason = ActionReasonAuditMode
+	}
+	return recommended, action, reason
 }
 
 // populateRequestValidationAudit extracts validation results by policy type and populates audit context

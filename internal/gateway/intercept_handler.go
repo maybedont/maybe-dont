@@ -259,16 +259,19 @@ func (h *InterceptHandler) handleResponsePhase(
 		)
 		// Fail-open: treat evaluation errors as allowed
 		results.Allowed = true
+		results.FailedOpen = true
 		results.Message = "Response evaluation failed, allowing (fail-open)"
 	}
 
 	action := "allow"
+	actionReason := DeriveAuditActionReason(results.Allowed, results.AuditModeBypass, results.FailedOpen, ActionReasonResponsePolicy)
 	if !results.Allowed {
 		action = "deny"
 	} else if results.RedactedContent != nil {
+		// A response policy changed what the caller gets, as on the MCP path.
 		action = "redact"
+		actionReason = string(ActionReasonResponsePolicy)
 	}
-	actionReason := DeriveAuditActionReason(results.Allowed, results.AuditModeBypass, results.FailedOpen, ActionReasonResponsePolicy)
 
 	h.writeResponseAuditEntry(r, start, valCtx, req, action, actionReason, &results)
 

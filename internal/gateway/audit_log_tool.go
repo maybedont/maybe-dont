@@ -267,8 +267,10 @@ type auditStatus struct {
 var auditStatuses = []auditStatus{
 	{
 		name:        "success",
-		description: "the request was allowed (action=allow), including audit_mode and fail_open passes. Also matches async_completion follow-up rows, which repeat the original action of a request that has its own row",
-		matches:     func(e *AuditEntry) bool { return e.Action == string(config.PolicyActionAllow) },
+		description: "the request was allowed (action=allow) and completed, including audit_mode and fail_open passes. Also matches async_completion follow-up rows, which repeat the original action of a request that has its own row",
+		matches: func(e *AuditEntry) bool {
+			return e.Action == string(config.PolicyActionAllow) && e.DownstreamError == ""
+		},
 	},
 	{
 		name:        "denied",
@@ -284,8 +286,13 @@ var auditStatuses = []auditStatus{
 	},
 	{
 		name:        "redacted",
-		description: "a response policy redacted the result (action=redact). Only intercept endpoint response evaluations write this today",
+		description: "a response policy redacted the result (action=redact)",
 		matches:     func(e *AuditEntry) bool { return e.Action == string(config.PolicyActionRedact) },
+	},
+	{
+		name:        "error",
+		description: "policy allowed the tool call but it did not complete (downstream_error is set: validation, session_expired, connect or call)",
+		matches:     func(e *AuditEntry) bool { return e.DownstreamError != "" },
 	},
 }
 

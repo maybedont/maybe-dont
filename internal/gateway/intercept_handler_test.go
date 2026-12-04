@@ -715,6 +715,7 @@ func TestInterceptHandler_AuditEntry_ResponsePhase(t *testing.T) {
 				},
 			},
 			expectAction:   "redact",
+			expectReason:   "response_policy",
 			expectRespVal:  true,
 			expectRedacted: true,
 		},
@@ -1292,6 +1293,7 @@ func TestInterceptHandler_ResponsePhase_FailOpen(t *testing.T) {
 	entries := auditWriter.getEntries()
 	require.Len(t, entries, 1)
 	assert.Equal(t, "allow", entries[0].Action)
+	assert.Equal(t, string(ActionReasonFailOpen), entries[0].ActionReason)
 }
 
 // --- mergeShellResults Edge Case Tests ---

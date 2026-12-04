@@ -53,13 +53,36 @@ type AuditEntry struct {
 
 	// Actions
 	RecommendedAction string `json:"recommended_action,omitempty"` // Omitted when fail-open prevents complete evaluation
-	Action            string `json:"action"`
-	ActionReason      string `json:"action_reason,omitempty"` // request_policy, response_policy, audit_mode, fail_open
+	Action            string `json:"action"`                       // allow, deny or redact
+	ActionReason      string `json:"action_reason,omitempty"`      // request_policy, response_policy, audit_mode, fail_open
+
+	// DownstreamError is set when the gateway allowed a tool call but could not
+	// complete it. It holds a DownstreamErrorClass, never the error text, which
+	// can carry downstream URLs, credentials or addresses.
+	DownstreamError DownstreamErrorClass `json:"downstream_error,omitempty"`
 
 	// Timing
 	DurationMs     int64 `json:"duration_ms"`      // Total wall-clock time from validation_started to created_at
 	TotalBlockedMs int64 `json:"total_blocked_ms"` // Time caller was blocked (validation + tool call)
 }
+
+// DownstreamErrorClass says why an allowed tool call did not complete.
+type DownstreamErrorClass string
+
+const (
+	// DownstreamErrorValidation means request validation itself failed, so the
+	// call was never sent downstream.
+	DownstreamErrorValidation DownstreamErrorClass = "validation"
+	// DownstreamErrorSessionExpired means the caller's gateway session was
+	// missing or gone before the downstream could be reached.
+	DownstreamErrorSessionExpired DownstreamErrorClass = "session_expired"
+	// DownstreamErrorConnect means the downstream server could not be
+	// connected for the caller's session.
+	DownstreamErrorConnect DownstreamErrorClass = "connect"
+	// DownstreamErrorCall means the downstream was called and the call failed,
+	// in transport or with a JSON-RPC error.
+	DownstreamErrorCall DownstreamErrorClass = "call"
+)
 
 // AuditToolInfo contains tool identification and execution details.
 // Populated for MCP tool calls, nil for CLI validations.
@@ -238,6 +261,11 @@ func (ac *AuditContext) SetActions(recommended, actual string, reason ActionReas
 	ac.entry.RecommendedAction = recommended
 	ac.entry.Action = actual
 	ac.entry.ActionReason = string(reason)
+}
+
+// SetDownstreamError records why an allowed tool call did not complete.
+func (ac *AuditContext) SetDownstreamError(class DownstreamErrorClass) {
+	ac.entry.DownstreamError = class
 }
 
 // SetTotalBlockedMs sets the cumulative time blocked (validation + tool call)

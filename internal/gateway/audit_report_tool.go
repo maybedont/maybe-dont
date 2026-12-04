@@ -43,6 +43,7 @@ type AuditReportStatistics struct {
 	TotalRequests    int            `json:"total_requests"`
 	SuccessCount     int            `json:"success_count"`
 	DeniedCount      int            `json:"denied_count"`
+	RedactedCount    int            `json:"redacted_count"`
 	ErrorCount       int            `json:"error_count"`
 	UniqueTools      int            `json:"unique_tools"`
 	UniqueClients    int            `json:"unique_clients"`
@@ -232,13 +233,20 @@ func (h *NativeToolsHandler) getEntriesForReport(ctx context.Context, timeRangeS
 		if ActionReason(entry.Audit.ActionReason) != ActionReasonAsyncCompletion {
 			stats.TotalRequests++
 
-			// Count by action (allow/deny)
-			switch entry.Audit.Action {
-			case string(config.PolicyActionAllow):
+			// Count each request in exactly one outcome. A call that policy
+			// allowed but that failed before or at the downstream is an error,
+			// not a success, so downstream_error is checked before the action.
+			// Unknown actions are also counted as errors.
+			switch {
+			case entry.Audit.DownstreamError != "":
+				stats.ErrorCount++
+			case entry.Audit.Action == string(config.PolicyActionAllow):
 				stats.SuccessCount++
-			case string(config.PolicyActionDeny):
+			case entry.Audit.Action == string(config.PolicyActionDeny):
 				stats.DeniedCount++
 				stats.SuccessfulDenies++ // Track successful denials
+			case entry.Audit.Action == string(config.PolicyActionRedact):
+				stats.RedactedCount++
 			default:
 				stats.ErrorCount++
 			}
@@ -422,7 +430,7 @@ func (h *NativeToolsHandler) prepareEntrySummary(entries []AuditLogEntry, stats 
 	var summary string
 
 	summary += fmt.Sprintf("Total Requests: %d\n", stats.TotalRequests)
-	summary += fmt.Sprintf("Success: %d, Denied: %d, Errors: %d\n", stats.SuccessCount, stats.DeniedCount, stats.ErrorCount)
+	summary += fmt.Sprintf("Success: %d, Denied: %d, Redacted: %d, Errors: %d\n", stats.SuccessCount, stats.DeniedCount, stats.RedactedCount, stats.ErrorCount)
 	summary += fmt.Sprintf("Unique Tools: %d, Unique Clients: %d\n\n", stats.UniqueTools, stats.UniqueClients)
 
 	// Policy effectiveness metrics (important for highlighting)
@@ -725,6 +733,7 @@ func (h *NativeToolsHandler) formatReportAsMarkdown(report *AuditReportResponse,
 	md += fmt.Sprintf("| Total Requests | %d |\n", report.Statistics.TotalRequests)
 	md += fmt.Sprintf("| Successful | %d |\n", report.Statistics.SuccessCount)
 	md += fmt.Sprintf("| Denied | %d |\n", report.Statistics.DeniedCount)
+	md += fmt.Sprintf("| Redacted | %d |\n", report.Statistics.RedactedCount)
 	md += fmt.Sprintf("| Errors | %d |\n", report.Statistics.ErrorCount)
 	md += fmt.Sprintf("| Unique Tools | %d |\n", report.Statistics.UniqueTools)
 	md += fmt.Sprintf("| Unique Clients | %d |\n\n", report.Statistics.UniqueClients)
