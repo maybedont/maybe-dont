@@ -1110,23 +1110,44 @@ func redactResourceURI(uri string) string {
 
 // lastUserinfoAt returns the index in rest (a URI after "scheme://") of the
 // last '@' that could end userinfo, or -1 if there is none. An '@' right after
-// a '/' in the path starts a path segment and is ordinary; past a '?' or '#'
-// every '@' counts, since the '?' or '#' may itself be part of a password.
+// a '/' in the path starts a path segment and is ordinary, unless the text
+// before the first '/' looks like "user:password" (a ':' not followed by a
+// numeric port): then a password ending in '/' would otherwise leak, as in
+// "s3://key:secret/@bucket". Past a '?' or '#' every '@' counts, since the
+// '?' or '#' may itself be part of a password.
 func lastUserinfoAt(rest string) int {
 	pathEnd := strings.IndexAny(rest, "?#")
 	if pathEnd < 0 {
 		pathEnd = len(rest)
 	}
+	leadingAtIsOrdinary := !looksLikeUserinfo(rest[:pathEnd])
 	for i := len(rest) - 1; i >= 0; i-- {
 		if rest[i] != '@' {
 			continue
 		}
-		if i > 0 && i < pathEnd && rest[i-1] == '/' {
+		if leadingAtIsOrdinary && i > 0 && i < pathEnd && rest[i-1] == '/' {
 			continue
 		}
 		return i
 	}
 	return -1
+}
+
+// looksLikeUserinfo reports whether the text before the first '/' of a URI
+// path holds a ':' that can't be a host:port separator, so it may be the
+// "user:password" of a password containing '/'. A bracketed IPv6 host's
+// colons are ignored.
+func looksLikeUserinfo(beforeQuery string) bool {
+	hostPort, _, _ := strings.Cut(beforeQuery, "/")
+	if end := strings.LastIndex(hostPort, "]"); end >= 0 {
+		hostPort = hostPort[end+1:]
+	}
+	colon := strings.LastIndex(hostPort, ":")
+	if colon < 0 {
+		return false
+	}
+	port := hostPort[colon+1:]
+	return port == "" || strings.Trim(port, "0123456789") != ""
 }
 
 func stripQueryAndFragment(uri string) string {
