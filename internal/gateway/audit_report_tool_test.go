@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -330,7 +331,8 @@ func TestGetEntriesForReport_IncludesEntriesWithoutTool(t *testing.T) {
 func TestGetEntriesForReport_AsyncCompletionRowsNotCountedAsRequests(t *testing.T) {
 	// Tests that async_completion follow-up rows, which repeat the original action
 	// after AI rules finish, don't count as extra requests, while the AI denials
-	// recorded only on those rows still reach the denied-by-policy tally.
+	// recorded only on those rows still reach the denied-by-policy tally. The denied
+	// samples sent to the AI must agree with the totals, listing each request once.
 	asyncAIDeny := &AuditValidationInfo{AI: &AuditAIResult{Action: "deny", DecidingRule: "ai-no-destructive"}}
 	tests := []struct {
 		name         string
@@ -340,7 +342,20 @@ func TestGetEntriesForReport_AsyncCompletionRowsNotCountedAsRequests(t *testing.
 		wantDenied   int
 		wantTopTools map[string]int
 		wantByPolicy map[string]int
+		// wantDeniedSamples counts lines in the "Sample Denied Requests" section.
+		wantDeniedSamples int
 	}{
+		{
+			name: "CLI deny with async deny",
+			fixtures: []auditLogFixture{
+				{id: "cli-1", source: "cli", cli: fixtureGhCLI, action: "deny", actionReason: "request_policy"},
+				{id: "cli-1-async", source: "cli", cli: fixtureGhCLI, action: "deny", actionReason: "async_completion", requestValidation: asyncAIDeny},
+			},
+			wantTotal: 1, wantSuccess: 0, wantDenied: 1,
+			wantTopTools:      map[string]int{},
+			wantByPolicy:      map[string]int{"ai-no-destructive": 1},
+			wantDeniedSamples: 1,
+		},
 		{
 			name: "CLI allow with async AI deny",
 			fixtures: []auditLogFixture{
@@ -358,8 +373,9 @@ func TestGetEntriesForReport_AsyncCompletionRowsNotCountedAsRequests(t *testing.
 				{id: "int-1-async", source: "intercept", tool: fixtureGitHubTool, action: "deny", actionReason: "async_completion", requestValidation: asyncAIDeny},
 			},
 			wantTotal: 1, wantSuccess: 0, wantDenied: 1,
-			wantTopTools: map[string]int{"github__create_issue": 1},
-			wantByPolicy: map[string]int{"ai-no-destructive": 1},
+			wantTopTools:      map[string]int{"github__create_issue": 1},
+			wantByPolicy:      map[string]int{"ai-no-destructive": 1},
+			wantDeniedSamples: 1,
 		},
 		{
 			name: "mixed CLI, intercept and MCP",
@@ -391,6 +407,12 @@ func TestGetEntriesForReport_AsyncCompletionRowsNotCountedAsRequests(t *testing.
 			assert.Equal(t, 0, stats.ErrorCount)
 			assert.Equal(t, tt.wantTopTools, stats.TopTools)
 			assert.Equal(t, tt.wantByPolicy, stats.DeniedByPolicy)
+
+			summary := handler.prepareEntrySummary(entries, stats)
+			_, deniedSection, found := strings.Cut(summary, "Sample Denied Requests")
+			require.True(t, found, "summary should have a denied samples section")
+			assert.Equal(t, tt.wantDeniedSamples, strings.Count(deniedSection, "\n  - "),
+				"each denied request should be sampled once:\n%s", deniedSection)
 		})
 	}
 }

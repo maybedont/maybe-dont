@@ -272,7 +272,7 @@ var auditStatuses = []auditStatus{
 	},
 	{
 		name:        "denied",
-		description: "the request or response was blocked (action=deny)",
+		description: "the request or response was blocked (action=deny). Also matches async_completion follow-up rows, which repeat the original action of a request that has its own row",
 		matches:     func(e *AuditEntry) bool { return e.Action == string(config.PolicyActionDeny) },
 	},
 	{

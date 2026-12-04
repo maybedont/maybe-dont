@@ -458,7 +458,9 @@ func (h *NativeToolsHandler) prepareEntrySummary(entries []AuditLogEntry, stats 
 		if deniedCount >= 5 {
 			break
 		}
-		if entry.Audit == nil {
+		// Skip async_completion rows: they repeat the action of a request that already has
+		// its own row, so sampling them would list the same denial twice.
+		if entry.Audit == nil || ActionReason(entry.Audit.ActionReason) == ActionReasonAsyncCompletion {
 			continue
 		}
 		if entry.Audit.Action == string(config.PolicyActionDeny) {
