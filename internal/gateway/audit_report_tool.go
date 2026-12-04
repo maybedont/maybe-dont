@@ -330,7 +330,7 @@ func (h *NativeToolsHandler) generateAIReport(ctx context.Context, entries []Aud
 
 	// Create provider-agnostic AI client (uses configured endpoint, fixing the bug where
 	// endpoint was ignored and always defaulted to OpenAI)
-	client := NewAIProviderClient(h.config)
+	client := h.newAIProviderClient(h.config)
 
 	// Build the AI request with structured output schema
 	aiRequest := AIRequest{

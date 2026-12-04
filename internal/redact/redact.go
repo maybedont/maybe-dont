@@ -45,8 +45,11 @@ const secretKey = `(?:[a-z0-9]+[_-])*(?:api[_-]?key|key|token|password|passwd|se
 var jsonSecretPattern = regexp.MustCompile(`(?i)("` + secretKey + `"\s*:\s*")(?:\\.|[^"\\])*"`)
 
 // keyValuePattern matches a key=value pair with a secret key name, as in a
-// form body or a query string outside a URL.
-var keyValuePattern = regexp.MustCompile(`(?i)(\b` + secretKey + `=)[^\s&"',;}]+`)
+// form body, a query string outside a URL or a logfmt line. A quoted value
+// is matched to its closing quote, spaces included; the opening quote is
+// captured (groups 2-4) so the replacement keeps the value's quoting. An
+// unquoted value ends at whitespace or a delimiter.
+var keyValuePattern = regexp.MustCompile(`(?i)(\b` + secretKey + `=)(?:(")[^"]*"|(')[^']*'|(["']?)[^\s&"',;}]+)`)
 
 // tokenPrefixPattern matches credentials recognizable by their prefix:
 // OpenAI and Anthropic keys (sk-), GitHub tokens (ghp_, gho_, ghu_, ghs_,
@@ -84,7 +87,7 @@ func patternText(s string) string {
 		return groups[1] + Placeholder
 	})
 	s = jsonSecretPattern.ReplaceAllString(s, "${1}"+Placeholder+`"`)
-	s = keyValuePattern.ReplaceAllString(s, "${1}"+Placeholder)
+	s = keyValuePattern.ReplaceAllString(s, "${1}${2}${3}${4}"+Placeholder+"${2}${3}")
 	return tokenPrefixPattern.ReplaceAllString(s, Placeholder)
 }
 

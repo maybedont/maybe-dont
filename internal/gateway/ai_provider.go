@@ -295,16 +295,20 @@ func parseEndpointURL(endpoint string) (host, path string) {
 }
 
 // newProviderSecrets returns the configured credentials a provider removes
-// verbatim from its error text: the API key and every query parameter value.
-// A provider or proxy can echo them in a form no pattern recognizes, such as
-// Azure's "api-key: <hex>" header. Anthropic sends no query parameters, but
-// they are included for every provider so a value can't leak through
-// whichever provider is configured.
+// verbatim from its error text: the API key, every query parameter value and
+// every custom header value. A provider or proxy can echo them in a form no
+// pattern recognizes, such as Azure's "api-key: <hex>" header or a proxy's
+// custom auth header. Header and query parameter values that aren't secret
+// are removed too; losing them from an error message costs little next to
+// leaking a credential that was configured in one of them.
 func newProviderSecrets(cfg *config.Config) redact.Secrets {
 	aiCfg := cfg.Validation.AI
-	values := make([]string, 0, 1+len(aiCfg.QueryParams))
+	values := make([]string, 0, 1+len(aiCfg.QueryParams)+len(aiCfg.Headers))
 	values = append(values, aiCfg.APIKey)
 	for _, v := range aiCfg.QueryParams {
+		values = append(values, v)
+	}
+	for _, v := range aiCfg.Headers {
 		values = append(values, v)
 	}
 	return redact.NewSecrets(values...)

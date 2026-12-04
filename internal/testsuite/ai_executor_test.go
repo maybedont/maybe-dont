@@ -416,6 +416,54 @@ func TestClassifyErrorRedactsSecrets(t *testing.T) {
 	}
 }
 
+// TestCreateProviderClientRedactsConfiguredSecrets verifies that a provider
+// client built from a test suite model config removes the model's header and
+// query parameter values from provider errors, even when the provider echoes
+// them in a form no redaction pattern recognizes.
+func TestCreateProviderClientRedactsConfiguredSecrets(t *testing.T) {
+	const secretValue = "FAKEHEADERVAL0123"
+	tests := []struct {
+		name  string
+		model ModelConfig
+		body  string
+	}{
+		{
+			name:  "secret only in headers",
+			model: ModelConfig{Headers: map[string]any{"X-Custom-Auth": secretValue}},
+			body:  "x-custom-auth: " + secretValue,
+		},
+		{
+			name:  "secret only in query params",
+			model: ModelConfig{QueryParams: map[string]any{"sig": secretValue}},
+			body:  "unknown signature " + secretValue,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+
+			model := tt.model
+			model.Provider = gateway.ProviderOpenAICompatible
+			model.Endpoint = server.URL
+			model.Model = "test-model"
+			client, err := createProviderClient(model)
+			require.NoError(t, err)
+
+			_, err = client.Generate(context.Background(), gateway.AIRequest{UserPrompt: "test"})
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), secretValue)
+			result := classifyError(err, 30000)
+			assert.NotContains(t, result.Message, secretValue)
+			assert.NotContains(t, result.Details, secretValue)
+		})
+	}
+}
+
 // TestEvaluateResponsePolicies_DenyTrumpsRedact verifies that the test executor's
 // response policy aggregation gives deny strict priority over redact, matching
 // production behavior. This is a regression test for a last-writer-wins bug where

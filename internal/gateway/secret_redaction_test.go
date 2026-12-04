@@ -323,3 +323,90 @@ func TestAIResponseEngineErrorMessageRedacted(t *testing.T) {
 		})
 	}
 }
+
+// TestAIProviderStatusErrorHeaderSecretsRedacted verifies that a value from
+// validation.ai.headers, the only place some deployments put the credential
+// (a custom auth header for a proxy), is removed from the error and audit
+// text when the provider echoes it in a form no pattern recognizes.
+func TestAIProviderStatusErrorHeaderSecretsRedacted(t *testing.T) {
+	const headerValue = "FAKEHEADERVAL0123"
+	tests := []struct {
+		name     string
+		provider string
+	}{
+		{"openai", ProviderOpenAI},
+		{"openai_compatible", ProviderOpenAICompatible},
+		{"anthropic", ProviderAnthropic},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte("rejected request headers: x-custom-auth: " + headerValue))
+			}))
+			defer server.Close()
+
+			cfg := &config.Config{}
+			cfg.Validation.AI.Provider = tt.provider
+			cfg.Validation.AI.Endpoint = server.URL
+			cfg.Validation.AI.Headers = map[string]string{"X-Custom-Auth": headerValue}
+			cfg.Validation.AI.Model = "test-model"
+
+			_, err := NewAIProviderClient(cfg).Generate(context.Background(), AIRequest{UserPrompt: "test"})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "x-custom-auth", "non-secret body text is kept")
+			assert.NotContains(t, err.Error(), headerValue)
+			assert.NotContains(t, formatAuditError(classifyProviderError(err), err), headerValue)
+		})
+	}
+}
+
+// TestGenerateAuditReport_RawErrorRedacted verifies that generate_audit_report
+// redacts the error it returns to the agent itself, so a credential in an
+// error that the provider client didn't redact (a provider that doesn't, or
+// a wrapping layer that adds one) never reaches the tool result.
+func TestGenerateAuditReport_RawErrorRedacted(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"bearer token", errors.New("proxy said: Authorization: Bearer " + fakeSecret)},
+		{"url with query", errors.New(`Post "https://h/v1?api-key=` + fakeSecret + `": EOF`)},
+		{"github token in provider cause", &AIProviderError{Category: ErrCategoryAPIError, Message: "network error", Cause: errors.New("bad credentials ghp_FAKE" + fakeSecret)}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			auditPath := filepath.Join(t.TempDir(), "audit.log")
+			entry := fmt.Sprintf(`{"level":"info","ts":%f,"msg":"Tool call audit","logger":"audit","audit":{"tool":{"name":"create_issue","client":"github","prefixed_name":"github__create_issue"},"action":"allow"}}`+"\n",
+				float64(time.Now().Unix()))
+			require.NoError(t, os.WriteFile(auditPath, []byte(entry), 0o644))
+
+			cfg := &config.Config{}
+			cfg.NativeTools.AuditLog.Enabled = true
+			cfg.NativeTools.AuditLog.MaxEntries = 1000
+			cfg.NativeTools.AuditReport.Enabled = true
+			cfg.NativeTools.AuditReport.MaxEntries = 1000
+			cfg.NativeTools.AuditReport.TimeoutSeconds = 30
+			cfg.Validation.AI.APIKey = "test-key"
+
+			mockClient := NewMockAIProviderClient()
+			mockClient.SetError(tt.err)
+			handler := NewNativeToolsHandler(cfg, newTestLogger(t), auditPath)
+			handler.newAIProviderClient = func(*config.Config) AIProviderClient { return mockClient }
+			req := mcp.CallToolRequest{}
+			req.Params.Name = ToolGenerateAuditReport
+			req.Params.Arguments = map[string]any{}
+
+			result, err := handler.handleGenerateAuditReport(context.Background(), req)
+			require.NoError(t, err)
+			require.True(t, result.IsError)
+			text, ok := mcp.AsTextContent(result.Content[0])
+			require.True(t, ok)
+			assert.Contains(t, text.Text, "Failed to generate report")
+			assert.NotContains(t, text.Text, fakeSecret)
+		})
+	}
+}

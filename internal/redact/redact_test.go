@@ -197,6 +197,31 @@ func TestText(t *testing.T) {
 			want: `API_KEY=[REDACTED]`,
 		},
 		{
+			name: "double-quoted value",
+			in:   `login failed: password="hunter2FAKE" for bob`,
+			want: `login failed: password="[REDACTED]" for bob`,
+		},
+		{
+			name: "single-quoted value",
+			in:   `api_key='FAKEKEY123456789' rejected`,
+			want: `api_key='[REDACTED]' rejected`,
+		},
+		{
+			name: "quoted value with spaces",
+			in:   `token="FAKE TOKEN WITH SPACE", user=bob`,
+			want: `token="[REDACTED]", user=bob`,
+		},
+		{
+			name: "unbalanced quote",
+			in:   `token="FAKETOKEN`,
+			want: `token="[REDACTED]`,
+		},
+		{
+			name: "unquoted value stops at delimiters as before",
+			in:   `password=hunter2FAKE,next secret=FAKE;tail key=FAKE}`,
+			want: `password=[REDACTED],next secret=[REDACTED];tail key=[REDACTED]}`,
+		},
+		{
 			name: "JSON secret field",
 			in:   `{"error":"bad key","api_key":"SECRET","token": "SECRET"}`,
 			want: `{"error":"bad key","api_key":"[REDACTED]","token": "[REDACTED]"}`,
