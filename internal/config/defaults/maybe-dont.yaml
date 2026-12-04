@@ -59,6 +59,17 @@ downstream_mcp_servers:
   #   type: http
   #   url: "https://mcp.example.com/mcp"
   #   allow_cross_origin_redirects: true
+  #
+  # Prompts and resources (including resource templates) are passed through
+  # and written to the audit log, but request and response policies do NOT
+  # check them: a deny-everything rule still lets prompts/get and
+  # resources/read through. Both default to true. To hide a server's prompts
+  # or resources from agents:
+  # example-no-prompts:
+  #   type: http
+  #   url: "https://mcp.example.com/mcp"
+  #   expose_prompts: false    # MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_<NAME>_EXPOSE_PROMPTS
+  #   expose_resources: false  # MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_<NAME>_EXPOSE_RESOURCES
 
 # Server configuration
 server:

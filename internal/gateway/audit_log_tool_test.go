@@ -901,7 +901,10 @@ func TestParseAuditLine_ZapFormatWithNewSchema(t *testing.T) {
 type auditLogFixture struct {
 	id           string
 	source       string
+	method       string
 	tool         *AuditToolInfo
+	prompt       *AuditPromptInfo
+	resource     *AuditResourceInfo
 	cli          *AuditCLIInfo
 	action       string
 	actionReason string
@@ -924,9 +927,12 @@ func writeDirectAuditLog(t *testing.T, fixtures []auditLogFixture) string {
 		created := now.Add(-f.age).Add(time.Duration(i) * time.Millisecond)
 		entry := AuditEntry{
 			Source:            f.source,
+			Method:            f.method,
 			ValidationStarted: created.Format(time.RFC3339Nano),
 			CreatedAt:         created.Format(time.RFC3339Nano),
 			Tool:              f.tool,
+			Prompt:            f.prompt,
+			Resource:          f.resource,
 			CLI:               f.cli,
 			UpstreamRequest:   UpstreamRequestInfo{RequestID: f.id},
 			RequestValidation: f.requestValidation,
@@ -1202,6 +1208,42 @@ func TestParseAuditLine_DirectFormatWithoutTool(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, entry.Audit)
 			assert.False(t, entryTime.IsZero(), "entry time should come from created_at")
+		})
+	}
+}
+
+// TestMatchesFilter_Method verifies the method filter: prompt and resource
+// entries match their method, MCP tool entries written before the method
+// field existed still match tools/call, and other sources match no method.
+func TestMatchesFilter_Method(t *testing.T) {
+	auditPath := writeDirectAuditLog(t, []auditLogFixture{
+		{id: "legacy-tool", source: "mcp", tool: fixtureGitHubTool, action: "allow"},
+		{id: "tool", source: "mcp", method: "tools/call", tool: fixtureGitHubTool, action: "allow"},
+		{id: "prompt", source: "mcp", method: "prompts/get", prompt: &AuditPromptInfo{Name: "github__greet", Client: "github"}, action: "allow"},
+		{id: "resource", source: "mcp", method: "resources/read", resource: &AuditResourceInfo{URI: "github__repo://x", Client: "github"}, action: "allow"},
+		{id: "cli", source: "cli", cli: &AuditCLIInfo{Command: "ls"}, action: "allow"},
+	})
+	cfg := &config.Config{}
+	cfg.NativeTools.AuditLog.MaxEntries = 100
+	handler := NewNativeToolsHandler(cfg, newTestLogger(t), auditPath)
+
+	tests := []struct {
+		method string
+		want   []string
+	}{
+		{method: "tools/call", want: []string{"legacy-tool", "tool"}},
+		{method: "prompts/get", want: []string{"prompt"}},
+		{method: "resources/read", want: []string{"resource"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method, func(t *testing.T) {
+			entries, _, err := handler.readAuditLogEntries(context.Background(), 100, 0, AuditLogFilter{Method: tt.method})
+			require.NoError(t, err)
+			ids := make([]string, 0, len(entries))
+			for _, e := range entries {
+				ids = append(ids, e.Audit.UpstreamRequest.RequestID)
+			}
+			assert.ElementsMatch(t, tt.want, ids)
 		})
 	}
 }

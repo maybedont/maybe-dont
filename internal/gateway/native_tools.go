@@ -271,13 +271,18 @@ func (h *NativeToolsHandler) getAuditLogToolDefinition() mcp.Tool {
 							"enum":        auditSources,
 							"description": "Filter by the validation path that wrote the entry: mcp (MCP tool calls through the gateway), cli (CLI command validations), action (action validations), intercept (intercept endpoint evaluations)",
 						},
+						"method": map[string]interface{}{
+							"type":        "string",
+							"enum":        auditMethods,
+							"description": "Filter MCP entries by method: tools/call, prompts/get or resources/read (resource and resource template reads). Prompts and resources are audited but not policy-checked. Excludes entries from other sources, such as CLI validations",
+						},
 						"tool_name": map[string]interface{}{
 							"type":        "string",
-							"description": "Filter by tool name (supports prefix matching). Excludes entries with no tool, such as CLI validations",
+							"description": "Filter by tool name (supports prefix matching). Excludes entries with no tool, such as CLI validations, prompts and resources",
 						},
 						"client": map[string]interface{}{
 							"type":        "string",
-							"description": "Filter by downstream client name. Excludes entries with no tool, such as CLI validations",
+							"description": "Filter by downstream client name of a tool call, prompt get or resource read. Excludes entries with no downstream client, such as CLI validations",
 						},
 					},
 				},

@@ -284,9 +284,12 @@ func (g *Gateway) onRequestInitialization(ctx context.Context, id any, message a
 	// Session doesn't exist in our SessionManager, but the tool belongs to a
 	// configured downstream client. This means the AI agent is using a stale
 	// session (e.g., from before a server restart).
+	// toolName is a resource URI for resources/read, which can carry a token,
+	// so the log only ever gets the redacted form. A tool or prompt name has
+	// no query string or userinfo and is logged unchanged.
 	g.logger.Debug(ctx, "Stale session detected for downstream tool call",
 		zap.String("session_id", sessionID),
-		zap.String("tool_name", toolName),
+		zap.String("tool_name", redactResourceURI(toolName)),
 		zap.String("client_prefix", clientName))
 
 	return &SessionExpiredError{
@@ -528,6 +531,10 @@ func (g *Gateway) initMCPServer() (*server.MCPServer, error) {
 		// Continue - we'll work with what we discovered
 	}
 
+	if discovered != nil {
+		g.dropUnexposedCapabilities(ctx, discovered)
+	}
+
 	// Determine capabilities based on what was discovered
 	hasTools := false
 	hasPrompts := false
@@ -555,6 +562,14 @@ func (g *Gateway) initMCPServer() (*server.MCPServer, error) {
 		}
 		for _, resources := range discovered.Resources {
 			if len(resources) > 0 {
+				hasResources = true
+				break
+			}
+		}
+		// Resource templates are read with resources/read too, so a server
+		// with only templates still needs the resources capability.
+		for _, templates := range discovered.Templates {
+			if len(templates) > 0 {
 				hasResources = true
 				break
 			}
@@ -591,6 +606,33 @@ func (g *Gateway) initMCPServer() (*server.MCPServer, error) {
 	}
 
 	return srv, nil
+}
+
+// dropUnexposedCapabilities removes the prompts of servers with
+// expose_prompts: false, and the resources and resource templates of servers
+// with expose_resources: false, before they are registered. Unregistered
+// items are missing from prompts/list and resources/list, and the SDK rejects
+// a direct get or read of them as unknown, so the gateway never forwards it.
+// When no server exposes any, the capability isn't advertised either.
+func (g *Gateway) dropUnexposedCapabilities(ctx context.Context, discovered *DiscoveredCapabilities) {
+	for clientName, cfg := range g.clientManager.GetClientConfigs() {
+		if !cfg.ExposesPrompts() {
+			if n := len(discovered.Prompts[clientName]); n > 0 {
+				g.logger.Info(ctx, "Not exposing prompts (expose_prompts: false)",
+					zap.String("client", clientName), zap.Int("prompts", n))
+			}
+			delete(discovered.Prompts, clientName)
+		}
+		if !cfg.ExposesResources() {
+			resources, templates := len(discovered.Resources[clientName]), len(discovered.Templates[clientName])
+			if resources+templates > 0 {
+				g.logger.Info(ctx, "Not exposing resources (expose_resources: false)",
+					zap.String("client", clientName), zap.Int("resources", resources), zap.Int("templates", templates))
+			}
+			delete(discovered.Resources, clientName)
+			delete(discovered.Templates, clientName)
+		}
+	}
 }
 
 // registerDiscoveredCapabilities registers all discovered tools, prompts, and resources
