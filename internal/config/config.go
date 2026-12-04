@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1303,6 +1304,14 @@ func LoadConfig(configDir, configFileName string) (*Config, error) {
 		configName = strings.TrimSuffix(strings.TrimSuffix(configFileName, ".yaml"), ".yml")
 	}
 	v.SetConfigName(configName)
+
+	// Viper's file search discards stat errors, so a config dir (or a parent) that
+	// can't be searched looks the same as a missing file. Stat the file ourselves so
+	// a permission problem fails startup instead of silently skipping the file.
+	configFilePath := filepath.Join(resolvedConfigDir, configName+".yaml")
+	if _, err := os.Stat(configFilePath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("cannot access config file: %w", err)
+	}
 
 	// A missing config file is fine because the gateway can be configured entirely
 	// via environment variables. Any other error means the file exists but could not

@@ -2,7 +2,9 @@ package config
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -54,6 +56,10 @@ func GetDefaultFiles() []DefaultFile {
 // bootstrap is skipped. This allows the gateway to start when configuration is provided
 // entirely via environment variables with a read-only config directory.
 //
+// Failing to check whether maybe-dont.yaml exists (e.g., the config directory or a parent
+// can't be searched) is an error, because the user may have a config file there that
+// would otherwise be silently ignored.
+//
 // Returns the list of files that were created.
 func WriteDefaultsIfMissing(configDir string) ([]string, error) {
 	mainConfigPath := filepath.Join(configDir, "maybe-dont.yaml")
@@ -62,10 +68,8 @@ func WriteDefaultsIfMissing(configDir string) ([]string, error) {
 	if _, err := os.Stat(mainConfigPath); err == nil {
 		// Config exists, user has their own setup - don't write anything
 		return nil, nil
-	} else if !os.IsNotExist(err) {
-		// Some other error (permission denied, etc.) - report and skip bootstrap
-		_, _ = fmt.Fprintf(os.Stderr, "Note: Cannot check if config exists at %s: %v. Skipping bootstrap.\n", mainConfigPath, err)
-		return nil, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("cannot access config file: %w", err)
 	}
 
 	// Main config doesn't exist - this is a fresh install, write all defaults

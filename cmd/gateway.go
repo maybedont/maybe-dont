@@ -44,7 +44,7 @@ comprehensive audit logging.`,
 		// Write default config files if they don't exist (first-run bootstrap)
 		createdFiles, err := config.WriteDefaultsIfMissing(resolvedCfgDir)
 		if err != nil {
-			return fmt.Errorf("failed to write default config files: %w", err)
+			return fmt.Errorf("failed to bootstrap configuration: %w", err)
 		}
 		if len(createdFiles) > 0 {
 			fmt.Printf("Configuration initialized at %s\n", resolvedCfgDir)
