@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -89,7 +90,7 @@ func parseAuditLine(line []byte) (*AuditLogEntry, time.Time, error) {
 	var directEntry AuditEntry
 	if err := json.Unmarshal(line, &directEntry); err == nil {
 		// Check if this looks like a direct AuditEntry (has validation_started which is unique to new format)
-		if directEntry.ValidationStarted != "" && directEntry.Tool != nil && directEntry.Tool.PrefixedName != "" {
+		if directEntry.ValidationStarted != "" && isIdentifiableAuditEntry(&directEntry) {
 			// Parse timestamp from created_at
 			var entryTime time.Time
 			if directEntry.CreatedAt != "" {
@@ -164,13 +165,21 @@ func parseAuditLine(line []byte) (*AuditLogEntry, time.Time, error) {
 	// Try parsing as new zap-formatted log entry with new AuditEntry schema
 	var newEntry AuditLogEntry
 	if err := json.Unmarshal(line, &newEntry); err == nil {
-		if newEntry.Audit != nil && newEntry.Audit.Tool != nil && newEntry.Audit.Tool.PrefixedName != "" {
+		if newEntry.Audit != nil && isIdentifiableAuditEntry(newEntry.Audit) {
 			entryTime := timestampToTime(newEntry.Timestamp)
 			return &newEntry, entryTime, nil
 		}
 	}
 
 	return nil, time.Time{}, fmt.Errorf("unable to parse audit entry")
+}
+
+// isIdentifiableAuditEntry reports whether a decoded entry is an audit record rather than
+// some other JSON object that happened to unmarshal. Every writer sets source, which lets
+// entries without a tool section (CLI today, prompts and resources later) through. Entries
+// written before source existed are MCP tool calls, so a tool name identifies those.
+func isIdentifiableAuditEntry(entry *AuditEntry) bool {
+	return entry.Source != "" || (entry.Tool != nil && entry.Tool.PrefixedName != "")
 }
 
 // convertLegacyEntry converts a legacy audit entry to the new format
@@ -240,8 +249,92 @@ func convertLegacyEntry(legacy *legacyAuditEntry) *AuditEntry {
 // AuditLogFilter represents filters for audit log queries
 type AuditLogFilter struct {
 	Status   string `json:"status"`
+	Source   string `json:"source"`
 	ToolName string `json:"tool_name"`
 	Client   string `json:"client"`
+}
+
+// auditStatus is a status value accepted by the get_audit_log status filter.
+type auditStatus struct {
+	name        string
+	description string
+	matches     func(entry *AuditEntry) bool
+}
+
+// auditStatuses lists the status filter values in the order the tool schema advertises them.
+// Only add a value here when some audit writer produces entries it can match, so agents
+// are never offered a filter that always returns nothing.
+var auditStatuses = []auditStatus{
+	{
+		name:        "success",
+		description: "the request was allowed (action=allow), including audit_mode and fail_open passes. Also matches async_completion follow-up rows, which repeat the original action of a request that has its own row",
+		matches:     func(e *AuditEntry) bool { return e.Action == string(config.PolicyActionAllow) },
+	},
+	{
+		name:        "denied",
+		description: "the request or response was blocked (action=deny)",
+		matches:     func(e *AuditEntry) bool { return e.Action == string(config.PolicyActionDeny) },
+	},
+	{
+		name:        "response_denied",
+		description: "a response policy blocked the result (action=deny, action_reason=response_policy)",
+		matches: func(e *AuditEntry) bool {
+			return e.Action == string(config.PolicyActionDeny) && e.ActionReason == string(ActionReasonResponsePolicy)
+		},
+	},
+	{
+		name:        "redacted",
+		description: "a response policy redacted the result (action=redact). Only intercept endpoint response evaluations write this today",
+		matches:     func(e *AuditEntry) bool { return e.Action == string(config.PolicyActionRedact) },
+	},
+}
+
+// auditSources lists the source filter values: one per validation path that writes audit entries.
+var auditSources = []string{"mcp", "cli", "action", "intercept"}
+
+// legacyAuditSource is the source of entries written before the source field existed,
+// which were all MCP tool calls.
+const legacyAuditSource = "mcp"
+
+// findAuditStatus returns the status filter definition for name.
+func findAuditStatus(name string) (auditStatus, bool) {
+	for _, status := range auditStatuses {
+		if status.name == name {
+			return status, true
+		}
+	}
+	return auditStatus{}, false
+}
+
+// auditStatusNames returns the accepted status filter values in schema order.
+func auditStatusNames() []string {
+	names := make([]string, 0, len(auditStatuses))
+	for _, status := range auditStatuses {
+		names = append(names, status.name)
+	}
+	return names
+}
+
+// auditEntrySource returns the validation path that produced the entry.
+func auditEntrySource(entry *AuditEntry) string {
+	if entry.Source == "" {
+		return legacyAuditSource
+	}
+	return entry.Source
+}
+
+// validate rejects filter values the tool doesn't advertise. An unknown value would
+// otherwise match nothing, which an agent can't tell apart from an empty log.
+func (f AuditLogFilter) validate() error {
+	if f.Status != "" {
+		if _, ok := findAuditStatus(f.Status); !ok {
+			return fmt.Errorf("invalid status %q (supported: %s)", f.Status, strings.Join(auditStatusNames(), ", "))
+		}
+	}
+	if f.Source != "" && !slices.Contains(auditSources, f.Source) {
+		return fmt.Errorf("invalid source %q (supported: %s)", f.Source, strings.Join(auditSources, ", "))
+	}
+	return nil
 }
 
 // AuditLogResponse represents the response from get_audit_log
@@ -272,6 +365,9 @@ func (h *NativeToolsHandler) handleGetAuditLog(ctx context.Context, req mcp.Call
 			if s, ok := f["status"].(string); ok {
 				filter.Status = s
 			}
+			if s, ok := f["source"].(string); ok {
+				filter.Source = s
+			}
 			if t, ok := f["tool_name"].(string); ok {
 				filter.ToolName = t
 			}
@@ -279,6 +375,13 @@ func (h *NativeToolsHandler) handleGetAuditLog(ctx context.Context, req mcp.Call
 				filter.Client = c
 			}
 		}
+	}
+
+	if limit < 1 {
+		return mcp.NewToolResultError(fmt.Sprintf("Invalid limit: %d (must be at least 1)", limit)), nil
+	}
+	if err := filter.validate(); err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("Invalid filter: %v", err)), nil
 	}
 
 	// Enforce max entries limit
@@ -362,8 +465,9 @@ func (h *NativeToolsHandler) readAuditLogEntries(ctx context.Context, limit int,
 		cutoffTime = time.Now().Add(-timeRange)
 	}
 
-	// Read backwards from end of file
-	var entries []AuditLogEntry
+	// Read backwards from end of file. Start non-nil so an empty result serializes
+	// as "entries":[] rather than null.
+	entries := []AuditLogEntry{}
 	totalCount := 0
 
 	const chunkSize = 64 * 1024 // 64KB chunks
@@ -526,43 +630,36 @@ func (h *NativeToolsHandler) extractLinesReverse(chunk []byte, hasMoreBefore boo
 	return result
 }
 
-// matchesFilter checks if an audit entry matches the specified filters
+// matchesFilter checks if an audit entry matches the specified filters.
+// Filters must already be validated by AuditLogFilter.validate.
 func (h *NativeToolsHandler) matchesFilter(entry AuditLogEntry, filter AuditLogFilter) bool {
-	if entry.Audit == nil {
+	audit := entry.Audit
+	if audit == nil {
 		return false
 	}
 
-	// Skip entries that don't have tool info (required for MCP tool audits)
-	// CLI audit entries will have CLI field instead - handle those separately when needed
-	if entry.Audit.Tool == nil || entry.Audit.Tool.PrefixedName == "" {
-		return false
-	}
-
-	// Filter by status (action field: "allow" or "deny")
 	if filter.Status != "" {
-		// Map old status values to new action values for backward compatibility
-		expectedAction := filter.Status
-		switch filter.Status {
-		case "success":
-			expectedAction = string(config.PolicyActionAllow)
-		case "denied", "response_denied":
-			expectedAction = string(config.PolicyActionDeny)
-		}
-		if entry.Audit.Action != expectedAction {
+		status, ok := findAuditStatus(filter.Status)
+		if !ok || !status.matches(audit) {
 			return false
 		}
 	}
 
-	// Filter by tool name (prefix matching on prefixed_name)
-	if filter.ToolName != "" {
-		if !strings.HasPrefix(entry.Audit.Tool.PrefixedName, filter.ToolName) {
-			return false
-		}
+	if filter.Source != "" && auditEntrySource(audit) != filter.Source {
+		return false
 	}
 
-	// Filter by client name
-	if filter.Client != "" {
-		if entry.Audit.Tool.Client != filter.Client {
+	// tool_name and client describe a tool call, so entries without a tool (such as CLI
+	// validations) never match them.
+	if filter.ToolName != "" || filter.Client != "" {
+		if audit.Tool == nil {
+			return false
+		}
+		// Prefix matching on prefixed_name
+		if filter.ToolName != "" && !strings.HasPrefix(audit.Tool.PrefixedName, filter.ToolName) {
+			return false
+		}
+		if filter.Client != "" && audit.Tool.Client != filter.Client {
 			return false
 		}
 	}
