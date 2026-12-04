@@ -294,13 +294,29 @@ func parseEndpointURL(endpoint string) (host, path string) {
 	return host, path
 }
 
+// newProviderSecrets returns the configured credentials a provider removes
+// verbatim from its error text: the API key and every query parameter value.
+// A provider or proxy can echo them in a form no pattern recognizes, such as
+// Azure's "api-key: <hex>" header. Anthropic sends no query parameters, but
+// they are included for every provider so a value can't leak through
+// whichever provider is configured.
+func newProviderSecrets(cfg *config.Config) redact.Secrets {
+	aiCfg := cfg.Validation.AI
+	values := make([]string, 0, 1+len(aiCfg.QueryParams))
+	values = append(values, aiCfg.APIKey)
+	for _, v := range aiCfg.QueryParams {
+		values = append(values, v)
+	}
+	return redact.NewSecrets(values...)
+}
+
 // newProviderRequestError converts an error from sending a request to an AI
 // provider, before any response arrived, into an AIProviderError.
 // providerName names the provider in the timeout message. The cause is
-// redacted: it is a *url.Error that quotes the request URL, query parameters
-// included.
-func newProviderRequestError(providerName string, err error) *AIProviderError {
-	cause := redact.Error(err)
+// redacted with secrets and the patterns: it is a *url.Error that quotes the
+// request URL, query parameters included.
+func newProviderRequestError(providerName string, err error, secrets redact.Secrets) *AIProviderError {
+	cause := secrets.Error(err)
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return &AIProviderError{Category: ErrCategoryTimeout, Message: "request to " + providerName + " timed out", Cause: cause}
@@ -312,10 +328,10 @@ func newProviderRequestError(providerName string, err error) *AIProviderError {
 }
 
 // newProviderStatusError converts a non-200 response from an AI provider into
-// an AIProviderError that keeps the status code and a redacted snippet of
-// the body, never the raw body.
-func newProviderStatusError(statusCode int, body []byte) *AIProviderError {
-	providerErr := &AIProviderError{StatusCode: statusCode, ResponseSnippet: responseSnippet(body)}
+// an AIProviderError that keeps the status code and a snippet of the body
+// redacted with secrets and the patterns, never the raw body.
+func newProviderStatusError(statusCode int, body []byte, secrets redact.Secrets) *AIProviderError {
+	providerErr := &AIProviderError{StatusCode: statusCode, ResponseSnippet: responseSnippet(body, secrets)}
 	switch {
 	case statusCode == http.StatusTooManyRequests:
 		providerErr.Category, providerErr.Message, providerErr.Retryable = ErrCategoryRateLimited, "rate limited", true
@@ -334,11 +350,11 @@ func newProviderStatusError(statusCode int, body []byte) *AIProviderError {
 // responseSnippet returns the start of an error response body for an
 // AIProviderError. The body is redacted before it is cut, so a cut can't
 // split a credential and leave part of it unmatched.
-func responseSnippet(body []byte) string {
+func responseSnippet(body []byte, secrets redact.Secrets) string {
 	if len(body) > maxResponseRedactBytes {
 		body = body[:maxResponseRedactBytes]
 	}
-	text := redact.Text(strings.TrimSpace(string(body)))
+	text := secrets.Text(strings.TrimSpace(string(body)))
 	if len(text) <= maxResponseSnippetBytes {
 		return text
 	}

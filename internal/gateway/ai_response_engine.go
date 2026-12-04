@@ -10,6 +10,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/maybedont/maybe-dont/internal/config"
+	"github.com/maybedont/maybe-dont/internal/redact"
 	"go.uber.org/zap"
 )
 
@@ -277,9 +278,11 @@ func (e *AIResponsePolicyEngine) EvaluateResponse(ctx context.Context, req mcp.C
 			if err != nil {
 				errCategory := classifyProviderError(err)
 				resultChan <- aiResponseRuleResult{
-					policy:       p,
-					result:       "error",
-					message:      fmt.Sprintf("Failed to evaluate response policy: %v", err),
+					policy: p,
+					result: "error",
+					// The message goes to the audit log, and the error text can
+					// carry the provider's response
+					message:      "Failed to evaluate response policy: " + redact.Text(err.Error()),
 					evaluationMs: durationMs,
 					err:          err,
 					errCategory:  errCategory,

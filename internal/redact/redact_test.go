@@ -145,6 +145,16 @@ func TestText(t *testing.T) {
 			want: `got bearer [REDACTED] in request`,
 		},
 		{
+			name: "long lower-case bearer token",
+			in:   `Bad credentials: Bearer abcdefghijklmnopqrstuvwxyz`,
+			want: `Bad credentials: Bearer [REDACTED]`,
+		},
+		{
+			name: "long lower-case basic credential",
+			in:   `sent basic abcdefghijklmnopqrstuvwxyz to proxy`,
+			want: `sent basic [REDACTED] to proxy`,
+		},
+		{
 			name: "basic credentials",
 			in:   `sent Basic dXNlcjpTRUNSRVQ= to proxy`,
 			want: `sent Basic [REDACTED] to proxy`,
@@ -340,4 +350,83 @@ func TestError(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSecrets verifies that Secrets removes configured values verbatim,
+// wherever they appear and whatever surrounds them (header-form echoes such
+// as "api-key: <value>" that no pattern recognizes), skips values too short
+// to replace safely, prefers the longer of two overlapping values, still
+// applies the pattern redaction, and that its Error keeps context errors.
+func TestSecrets(t *testing.T) {
+	const hexKey = "0123456789abcdef0123456789abcdef"
+	tests := []struct {
+		name    string
+		values  []string
+		in      string
+		want    string
+		absent  []string
+		present []string
+	}{
+		{
+			name:   "header-form echo of an Azure-style key",
+			values: []string{hexKey},
+			in:     "echoed api-key: " + hexKey + " back",
+			want:   "echoed api-key: [REDACTED] back",
+			absent: []string{hexKey},
+		},
+		{
+			name:   "bare query param value",
+			values: []string{"FAKEQUERYVALUE0123"},
+			in:     "signature FAKEQUERYVALUE0123 rejected",
+			want:   "signature [REDACTED] rejected",
+			absent: []string{"FAKEQUERYVALUE0123"},
+		},
+		{
+			name:   "overlapping values replace the longer one whole",
+			values: []string{"FAKE_SECRET", "FAKE_SECRET_LONGER"},
+			in:     "x FAKE_SECRET_LONGER y FAKE_SECRET z",
+			want:   "x [REDACTED] y [REDACTED] z",
+			absent: []string{"FAKE_SECRET", "LONGER"},
+		},
+		{
+			name:    "short and empty values are skipped",
+			values:  []string{"", "2024", "v1"},
+			in:      "api-version 2024 on v1",
+			want:    "api-version 2024 on v1",
+			present: []string{"2024"},
+		},
+		{
+			name:   "patterns still apply",
+			values: []string{hexKey},
+			in:     `Post "https://h/x?k=FAKE_SECRET": Bearer ghp_FAKE`,
+			want:   `Post "https://h/x": Bearer [REDACTED]`,
+			absent: []string{"FAKE_SECRET", "ghp_FAKE"},
+		},
+		{
+			name: "no values",
+			in:   "plain text",
+			want: "plain text",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			secrets := NewSecrets(tt.values...)
+			got := secrets.Text(tt.in)
+			assert.Equal(t, tt.want, got)
+			for _, a := range tt.absent {
+				assert.NotContains(t, got, a)
+				assert.NotContains(t, secrets.Error(errors.New(tt.in)).Error(), a)
+			}
+			for _, p := range tt.present {
+				assert.Contains(t, got, p)
+			}
+		})
+	}
+
+	t.Run("error keeps context errors", func(t *testing.T) {
+		err := NewSecrets(hexKey).Error(fmt.Errorf("key %s: %w", hexKey, context.DeadlineExceeded))
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.NotContains(t, err.Error(), hexKey)
+	})
 }

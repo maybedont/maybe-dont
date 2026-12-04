@@ -14,6 +14,7 @@ import (
 	"errors"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -52,10 +53,10 @@ var keyValuePattern = regexp.MustCompile(`(?i)(\b` + secretKey + `=)[^\s&"',;}]+
 // ghr_, github_pat_), Slack tokens (xoxb-, xoxp-, ...) and AWS access key IDs.
 var tokenPrefixPattern = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{4,}|gh[pousr]_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9_]{4,}|xox[abeoprs]-[A-Za-z0-9-]{4,}|AKIA[0-9A-Z]{12,})`)
 
-// plainWord matches an ordinary lower-case word, which after "bearer" or
+// plainWord matches a short lower-case word, which after "bearer" or
 // "basic" is English ("basic authentication", "bearer token"), not a
-// credential.
-var plainWord = regexp.MustCompile(`^[a-z]+$`)
+// credential. Longer all-lower-case strings are treated as credentials.
+var plainWord = regexp.MustCompile(`^[a-z]{1,15}$`)
 
 // Text returns s with credentials removed: userinfo, query string and
 // fragment from URLs of any scheme (scheme, host and path are kept);
@@ -63,6 +64,11 @@ var plainWord = regexp.MustCompile(`^[a-z]+$`)
 // key=value pairs and JSON fields whose key names a secret; and tokens with
 // a well-known prefix (sk-, ghp_, github_pat_, xoxb-, AKIA, ...).
 func Text(s string) string {
+	return Secrets{}.Text(s)
+}
+
+// patternText applies the pattern redaction described on Text.
+func patternText(s string) string {
 	s = urlPattern.ReplaceAllStringFunc(s, func(match string) string {
 		if strings.HasPrefix(match, `"`) {
 			return `"` + stripURL(match[1:len(match)-1]) + `"`
@@ -145,10 +151,61 @@ func (e *redactedError) Unwrap() error { return e.contextErr }
 // exception is context.DeadlineExceeded and context.Canceled, which callers
 // branch on with errors.Is and which hold no values.
 func Error(err error) error {
+	return Secrets{}.Error(err)
+}
+
+// minSecretLen is the shortest configured value Secrets replaces. Shorter
+// values (an api-version such as "2024") are too likely to appear in
+// ordinary text, and too short to be a credential.
+const minSecretLen = 8
+
+// Secrets removes known secret values, such as a configured API key, from
+// text verbatim before the pattern redaction of Text. Patterns can't
+// recognize a bare value or one echoed in an unfamiliar form ("api-key:
+// <hex>"), but a caller that holds the value can. The zero value removes
+// nothing beyond the patterns.
+type Secrets struct {
+	replacer *strings.Replacer
+}
+
+// NewSecrets returns a Secrets that removes each of values. Values shorter
+// than minSecretLen are skipped.
+func NewSecrets(values ...string) Secrets {
+	kept := make([]string, 0, len(values))
+	for _, v := range values {
+		if len(v) >= minSecretLen {
+			kept = append(kept, v)
+		}
+	}
+	if len(kept) == 0 {
+		return Secrets{}
+	}
+	// A Replacer tries its old strings in argument order at each position,
+	// so longer values go first: a value that is a prefix of another must not
+	// leave the other's tail behind.
+	slices.SortFunc(kept, func(a, b string) int { return len(b) - len(a) })
+	pairs := make([]string, 0, 2*len(kept))
+	for _, v := range kept {
+		pairs = append(pairs, v, Placeholder)
+	}
+	return Secrets{replacer: strings.NewReplacer(pairs...)}
+}
+
+// Text returns text with the known values and then the patterns of the
+// package-level Text removed.
+func (s Secrets) Text(text string) string {
+	if s.replacer != nil {
+		text = s.replacer.Replace(text)
+	}
+	return patternText(text)
+}
+
+// Error is the package-level Error with the known values also removed.
+func (s Secrets) Error(err error) error {
 	if err == nil {
 		return nil
 	}
-	redacted := &redactedError{text: Text(err.Error())}
+	redacted := &redactedError{text: s.Text(err.Error())}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		redacted.contextErr = context.DeadlineExceeded
