@@ -567,7 +567,9 @@ func (g *Gateway) initMCPServer() (*server.MCPServer, error) {
 			}
 		}
 		// Resource templates are read with resources/read too, so a server
-		// with only templates still needs the resources capability.
+		// with only templates gets the same resources capability as one with
+		// plain resources. The SDK would otherwise add a bare one, without
+		// listChanged, when the first template is registered.
 		for _, templates := range discovered.Templates {
 			if len(templates) > 0 {
 				hasResources = true

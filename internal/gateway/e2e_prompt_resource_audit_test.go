@@ -7,6 +7,8 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -415,4 +418,40 @@ func TestE2E_ExposeFalseEverywhereDropsCapabilities(t *testing.T) {
 	assert.Nil(t, caps.Prompts)
 	assert.Nil(t, caps.Resources)
 	assert.NotNil(t, caps.Tools)
+}
+
+// TestE2E_TemplateOnlyDownstreamAdvertisesResources verifies that a
+// downstream with resource templates but no plain resources gets the same
+// resources capability as one with plain resources, listChanged included,
+// and that an agent can list the templates and read through them. The SDK
+// adds a bare resources capability on its own when a template is registered,
+// so listChanged is what shows the gateway declared it.
+func TestE2E_TemplateOnlyDownstreamAdvertisesResources(t *testing.T) {
+	downstream := server.NewMCPServer("templates-only", "1.0.0", server.WithResourceCapabilities(false, false))
+	downstream.AddResourceTemplate(mcp.NewResourceTemplate(e2eResourceTemplate, "item"),
+		func(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+			return []mcp.ResourceContents{mcp.TextResourceContents{URI: req.Params.URI, MIMEType: "text/plain", Text: "templated item"}}, nil
+		},
+	)
+	ts := httptest.NewServer(server.NewStreamableHTTPServer(downstream))
+	t.Cleanup(ts.Close)
+
+	gw := startE2EGateway(t, fmt.Sprintf("  tmpl:\n    type: http\n    url: %q\n", ts.URL+"/mcp"))
+	c := gw.connect(t, nil)
+	caps := c.GetServerCapabilities()
+	require.NotNil(t, caps.Resources, "resources capability not advertised")
+	assert.True(t, caps.Resources.ListChanged, "resources capability not declared by the gateway")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	templates, err := c.ListResourceTemplates(ctx, mcp.ListResourceTemplatesRequest{})
+	require.NoError(t, err)
+	require.Len(t, templates.ResourceTemplates, 1)
+
+	readReq := mcp.ReadResourceRequest{}
+	readReq.Params.URI = "tmpl__test://items/42"
+	read, err := c.ReadResource(ctx, readReq)
+	require.NoError(t, err)
+	require.Len(t, read.Contents, 1)
+	assert.Equal(t, "templated item", read.Contents[0].(mcp.TextResourceContents).Text)
 }

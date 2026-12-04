@@ -17,9 +17,10 @@ import (
 
 // TestRedactResourceURI verifies that resource URIs recorded with
 // include_argument_values false lose their query string, fragment and
-// userinfo, where templated URIs carry tokens, for any scheme. A path
-// segment or opaque part with an '@' that could be misplaced userinfo is
-// dropped too. Everything else is kept.
+// userinfo, where templated URIs carry tokens, for any scheme. An '@' that
+// could end userinfo, even one after a '/', '?' or '#' that a password may
+// hold, drops everything before it and keeps only the host after it. Only an
+// '@' starting a path segment is ordinary.
 func TestRedactResourceURI(t *testing.T) {
 	tests := []struct {
 		name string
@@ -31,12 +32,17 @@ func TestRedactResourceURI(t *testing.T) {
 		{name: "fragment", uri: "file:///notes.txt#FAKE_SECRET", want: "file:///notes.txt"},
 		{name: "userinfo", uri: "https://user:FAKE_SECRET@host.example/path", want: "https://host.example/path"},
 		{name: "userinfo without path", uri: "custom://FAKE_SECRET@host?x=1", want: "custom://host"},
-		{name: "userinfo-looking at sign in a path segment drops the path", uri: "https://user/name:FAKE@host/x", want: "https://user"},
-		{name: "at sign inside a later path segment drops the path", uri: "mail://box/user@example.com", want: "mail://box"},
+		{name: "userinfo-looking at sign in a path segment keeps only the host after it", uri: "https://user/name:FAKE@host/x", want: "https://host"},
+		{name: "at sign inside a later path segment keeps only the text after it", uri: "mail://box/user@example.com", want: "mail://example.com"},
+		{name: "password with slash", uri: "s3://AKIAFAKE:ghp_FAKE/rest@bucket/key", want: "s3://bucket"},
+		{name: "password with question mark", uri: "https://user:pa?ss@host/x", want: "https://host"},
+		{name: "password with hash", uri: "https://user:pa#ss@host/x", want: "https://host"},
+		{name: "at sign in query", uri: "test://items/42?owner=a@FAKE", want: "test://FAKE"},
 		{name: "at sign starting a path segment kept", uri: "npm://registry/@scope/pkg", want: "npm://registry/@scope/pkg"},
 		{name: "opaque uri with query", uri: "urn:item:42?token=FAKE_SECRET", want: "urn:item:42"},
 		{name: "opaque uri with userinfo", uri: "custom:FAKE@host", want: "custom:"},
 		{name: "opaque mailto with password", uri: "mailto:user:FAKE@host", want: "mailto:"},
+		{name: "opaque uri with question mark in password", uri: "custom:user:pa?FAKE@host", want: "custom:"},
 		{name: "unparseable uri", uri: "weird uri with spaces?token=FAKE_SECRET", want: "weird uri with spaces"},
 		{name: "empty", uri: "", want: ""},
 	}
@@ -72,6 +78,13 @@ func TestOnRequestInitialization_StaleSessionLogRedactsURI(t *testing.T) {
 			params:     map[string]any{"uri": "github__https://user:FAKE_SECRET@host/x"},
 			wantLogged: "github__https://host/x",
 			forbidden:  "FAKE_SECRET",
+		},
+		{
+			name:       "resource read with slash in password",
+			method:     "resources/read",
+			params:     map[string]any{"uri": "github__s3://AKIAFAKE:ghp_FAKE/rest@bucket/key"},
+			wantLogged: "github__s3://bucket",
+			forbidden:  "FAKE",
 		},
 		{
 			name:       "tool call",

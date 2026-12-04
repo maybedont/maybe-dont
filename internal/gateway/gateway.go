@@ -1075,46 +1075,65 @@ func (g *Gateway) auditPromptArguments(args map[string]string) map[string]interf
 // string rather than url.Parse because resource URIs use arbitrary schemes and
 // need not parse.
 //
-// An '@' that could be misplaced userinfo also drops what holds it: the whole
-// path when a path segment has one after its first character (as in
-// "https://user/name:token@host/x"), or everything after the scheme of an
-// opaque URI ("mailto:user:token@host"). Other path segments are kept
-// verbatim: they identify the resource, though a template that puts a secret
-// in the path still records it.
+// A password can hold an unescaped '/', '?' or '#', so the userinfo search
+// runs over the whole URI before anything is cut. Any '@' could end userinfo
+// except one starting a path segment (as in "@scope/pkg"). When the last such
+// '@' sits inside the authority, the host and path after it are kept as
+// usual. When it sits past a '/', '?' or '#' there is no telling userinfo from
+// an ordinary '@', so only the host after it is kept: that can name the wrong
+// host for a URI like "mail://box/user@example.com", but it never keeps text
+// that may be a credential. An opaque URI with an '@' anywhere keeps only its
+// scheme. Path segments are otherwise kept verbatim: they identify the
+// resource, though a template that puts a secret in the path still records it.
 //
 // TODO: replace with an exported any-scheme helper in internal/redact once
 // #181 lands (not redact.URL, which blanks non-http URIs).
 func redactResourceURI(uri string) string {
-	if i := strings.IndexAny(uri, "?#"); i >= 0 {
-		uri = uri[:i]
-	}
 	scheme, rest, hasAuthority := strings.Cut(uri, "://")
 	if !hasAuthority {
 		if opaqueScheme, _, hasScheme := strings.Cut(uri, ":"); hasScheme && strings.Contains(uri, "@") {
 			return opaqueScheme + ":"
 		}
-		return uri
+		return stripQueryAndFragment(uri)
 	}
-	authority, path, hasPath := strings.Cut(rest, "/")
-	if at := strings.LastIndex(authority, "@"); at >= 0 {
-		authority = authority[at+1:]
+	at := lastUserinfoAt(rest)
+	if at < 0 {
+		return scheme + "://" + stripQueryAndFragment(rest)
 	}
-	if !hasPath || pathHasEmbeddedAt(path) {
-		return scheme + "://" + authority
+	afterAt := stripQueryAndFragment(rest[at+1:])
+	if strings.ContainsAny(rest[:at], "/?#") {
+		host, _, _ := strings.Cut(afterAt, "/")
+		return scheme + "://" + host
 	}
-	return scheme + "://" + authority + "/" + path
+	return scheme + "://" + afterAt
 }
 
-// pathHasEmbeddedAt reports whether a path segment has an '@' after its first
-// character, which could be userinfo that landed in the path. A leading '@'
-// (as in "@scope/pkg") is ordinary.
-func pathHasEmbeddedAt(path string) bool {
-	for _, segment := range strings.Split(path, "/") {
-		if strings.Contains(segment[min(1, len(segment)):], "@") {
-			return true
-		}
+// lastUserinfoAt returns the index in rest (a URI after "scheme://") of the
+// last '@' that could end userinfo, or -1 if there is none. An '@' right after
+// a '/' in the path starts a path segment and is ordinary; past a '?' or '#'
+// every '@' counts, since the '?' or '#' may itself be part of a password.
+func lastUserinfoAt(rest string) int {
+	pathEnd := strings.IndexAny(rest, "?#")
+	if pathEnd < 0 {
+		pathEnd = len(rest)
 	}
-	return false
+	for i := len(rest) - 1; i >= 0; i-- {
+		if rest[i] != '@' {
+			continue
+		}
+		if i > 0 && i < pathEnd && rest[i-1] == '/' {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+func stripQueryAndFragment(uri string) string {
+	if i := strings.IndexAny(uri, "?#"); i >= 0 {
+		return uri[:i]
+	}
+	return uri
 }
 
 // DiscoverPassThroughTools implements PassThroughDiscoveryProvider interface.

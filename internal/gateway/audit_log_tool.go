@@ -176,7 +176,7 @@ func parseAuditLine(line []byte) (*AuditLogEntry, time.Time, error) {
 
 // isIdentifiableAuditEntry reports whether a decoded entry is an audit record rather than
 // some other JSON object that happened to unmarshal. Every writer sets source, which lets
-// entries without a tool section (CLI today, prompts and resources later) through. Entries
+// entries without a tool section (CLI, prompts and resources) through. Entries
 // written before source existed are MCP tool calls, so a tool name identifies those.
 func isIdentifiableAuditEntry(entry *AuditEntry) bool {
 	return entry.Source != "" || (entry.Tool != nil && entry.Tool.PrefixedName != "")

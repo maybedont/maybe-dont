@@ -463,8 +463,11 @@ type AuditConfig struct {
 
 	// IncludeArgumentValues controls whether full argument values are included in audit entries.
 	// When true (default), full argument values are included for forensic analysis.
-	// When false, only argument flags/names are included (CLI) or param keys (MCP tools)
-	// to protect sensitive data like tokens and passwords.
+	// When false, values are left out to protect sensitive data like tokens and passwords.
+	// CLI commands keep only argument flags/names.
+	// MCP tool calls keep only param keys.
+	// MCP prompt gets keep only argument names.
+	// MCP resource reads keep the URI without its query string, fragment or userinfo.
 	IncludeArgumentValues *bool `mapstructure:"include_argument_values"`
 }
 
