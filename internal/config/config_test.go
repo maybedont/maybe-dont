@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -2475,7 +2476,7 @@ func TestResolveConfigDir_XDGSupport(t *testing.T) {
 		result, err := ResolveConfigDir("")
 		require.Error(t, err)
 		require.Empty(t, result)
-		require.Contains(t, err.Error(), "no config directory found")
+		require.Contains(t, err.Error(), "/nonexistent/readonly/path/.config/maybe-dont")
 	})
 
 	t.Run("does not fall back to ./config - requires explicit flag", func(t *testing.T) {
@@ -2514,6 +2515,105 @@ func TestResolveConfigDir_XDGSupport(t *testing.T) {
 		// Check permissions (masking off type bits) - 0700 for security
 		require.Equal(t, os.FileMode(0o700), info.Mode().Perm())
 	})
+}
+
+// TestResolveConfigDir_InaccessibleDirs verifies that ResolveConfigDir reports why a
+// candidate directory can't be used instead of silently moving on to the next one.
+// Falling back from an unusable $XDG_CONFIG_HOME to $HOME/.config would start the
+// gateway with freshly written defaults and ignore the user's config file.
+func TestResolveConfigDir_InaccessibleDirs(t *testing.T) {
+	tests := []struct {
+		name string
+		// setup prepares the directories under root and returns XDG_CONFIG_HOME ("" for unset).
+		setup           func(t *testing.T, root string) string
+		wantDir         string // expected result relative to root when no error is expected
+		wantErrContains []string
+		needsChmod      bool
+	}{
+		{
+			name: "unsearchable XDG_CONFIG_HOME holding a config file",
+			setup: func(t *testing.T, root string) string {
+				xdg := filepath.Join(root, "xdg")
+				require.NoError(t, os.MkdirAll(filepath.Join(xdg, "maybe-dont"), 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(xdg, "maybe-dont", "maybe-dont.yaml"), []byte("server:\n  type: http\n"), 0o600))
+				lockDir(t, xdg)
+				return xdg
+			},
+			wantErrContains: []string{filepath.Join("xdg", "maybe-dont"), "permission denied"},
+			needsChmod:      true,
+		},
+		{
+			name: "XDG_CONFIG_HOME/maybe-dont is a regular file",
+			setup: func(t *testing.T, root string) string {
+				xdg := filepath.Join(root, "xdg")
+				require.NoError(t, os.MkdirAll(xdg, 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(xdg, "maybe-dont"), []byte("not a dir"), 0o600))
+				return xdg
+			},
+			wantErrContains: []string{filepath.Join("xdg", "maybe-dont"), "not a directory"},
+		},
+		{
+			name: "missing XDG_CONFIG_HOME is created",
+			setup: func(t *testing.T, root string) string {
+				return filepath.Join(root, "missing-xdg")
+			},
+			wantDir: filepath.Join("missing-xdg", "maybe-dont"),
+		},
+		{
+			name: "unsearchable HOME/.config without XDG_CONFIG_HOME",
+			setup: func(t *testing.T, root string) string {
+				dotConfig := filepath.Join(root, "home", ".config")
+				require.NoError(t, os.MkdirAll(dotConfig, 0o700))
+				lockDir(t, dotConfig)
+				return ""
+			},
+			wantErrContains: []string{filepath.Join("home", ".config", "maybe-dont"), "permission denied"},
+			needsChmod:      true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.needsChmod && (runtime.GOOS == "windows" || os.Geteuid() == 0) {
+				t.Skip("chmod 000 does not block access on Windows or as root")
+			}
+			root := t.TempDir()
+			home := filepath.Join(root, "home")
+			require.NoError(t, os.MkdirAll(home, 0o700))
+			t.Setenv("HOME", home)
+			xdg := tc.setup(t, root)
+			t.Setenv("XDG_CONFIG_HOME", xdg)
+
+			result, err := ResolveConfigDir("")
+			if len(tc.wantErrContains) == 0 {
+				require.NoError(t, err)
+				require.Equal(t, filepath.Join(root, tc.wantDir), result)
+				info, statErr := os.Stat(result)
+				require.NoError(t, statErr)
+				require.True(t, info.IsDir())
+				return
+			}
+
+			require.Error(t, err)
+			require.Empty(t, result)
+			for _, want := range tc.wantErrContains {
+				require.Contains(t, err.Error(), want)
+			}
+			if xdg != "" {
+				// The $HOME/.config fallback must not have been created when the XDG candidate failed.
+				_, statErr := os.Stat(filepath.Join(home, ".config", "maybe-dont"))
+				require.ErrorIs(t, statErr, fs.ErrNotExist)
+			}
+		})
+	}
+}
+
+// lockDir removes all permissions from dir and restores them on cleanup so
+// t.TempDir can remove its contents.
+func lockDir(t *testing.T, dir string) {
+	t.Helper()
+	require.NoError(t, os.Chmod(dir, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 }
 
 // TestResolveLogDir_XDGSupport tests XDG Base Directory support for log resolution
@@ -2586,41 +2686,59 @@ func TestResolveLogDir_XDGSupport(t *testing.T) {
 	})
 }
 
-// TestEnsureDir tests the helper function for directory creation
+// TestEnsureDir verifies that ensureDir accepts or creates a usable directory and
+// returns an error naming the path when it can't be used.
 func TestEnsureDir(t *testing.T) {
-	t.Run("returns true when directory already exists", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		require.True(t, ensureDir(tmpDir))
-	})
+	tests := []struct {
+		name            string
+		setup           func(t *testing.T, root string) string // returns the path to ensure
+		wantErrContains []string
+	}{
+		{
+			name:  "existing directory",
+			setup: func(t *testing.T, root string) string { return root },
+		},
+		{
+			name:  "missing nested directory is created",
+			setup: func(t *testing.T, root string) string { return filepath.Join(root, "new", "nested", "dir") },
+		},
+		{
+			name: "path is a regular file",
+			setup: func(t *testing.T, root string) string {
+				path := filepath.Join(root, "existingfile")
+				require.NoError(t, os.WriteFile(path, []byte("test"), 0o600))
+				return path
+			},
+			wantErrContains: []string{"existingfile", "not a directory"},
+		},
+		{
+			name: "parent is a regular file",
+			setup: func(t *testing.T, root string) string {
+				parent := filepath.Join(root, "existingfile")
+				require.NoError(t, os.WriteFile(parent, []byte("test"), 0o600))
+				return filepath.Join(parent, "child")
+			},
+			wantErrContains: []string{filepath.Join("existingfile", "child"), "not a directory"},
+		},
+	}
 
-	t.Run("creates directory when it does not exist", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		newDir := tmpDir + "/new/nested/dir"
-
-		require.True(t, ensureDir(newDir))
-
-		info, err := os.Stat(newDir)
-		require.NoError(t, err)
-		require.True(t, info.IsDir())
-	})
-
-	t.Run("returns false when directory cannot be created", func(t *testing.T) {
-		// Try to create a directory in a non-existent path
-		result := ensureDir("/nonexistent/readonly/system/path/test")
-		require.False(t, result)
-	})
-
-	t.Run("returns false for file path instead of directory", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		filePath := tmpDir + "/existingfile"
-
-		// Create a file at the path
-		err := os.WriteFile(filePath, []byte("test"), 0o644)
-		require.NoError(t, err)
-
-		// ensureDir should return false since it's a file, not a directory
-		require.False(t, ensureDir(filePath))
-	})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := tc.setup(t, t.TempDir())
+			err := ensureDir(path)
+			if len(tc.wantErrContains) == 0 {
+				require.NoError(t, err)
+				info, statErr := os.Stat(path)
+				require.NoError(t, statErr)
+				require.True(t, info.IsDir())
+				return
+			}
+			require.Error(t, err)
+			for _, want := range tc.wantErrContains {
+				require.Contains(t, err.Error(), want)
+			}
+		})
+	}
 }
 
 // TestEnsureFileWritable tests the helper function for file writability validation
