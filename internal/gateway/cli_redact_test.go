@@ -277,6 +277,13 @@ func TestCLIAuditMasking_InterceptCompoundCommands(t *testing.T) {
 		{"background", "vault login FAKE_SECRET &", "vault"},
 		{"unparseable", `gh auth login --token "ghp_FAKE`, "gh"},
 		{"unparseable with env prefix", `TOKEN=ghp_FAKE gh "FAKE_SECRET`, "gh"},
+		// When the shell parser fails, quoted env values can split across
+		// whitespace fields, so the first word is only trusted if nothing
+		// before it is quoted and it looks like a command name.
+		{"unparseable with quoted env value", `GITHUB_TOKEN="ghp_FAKE SECRET2" gh pr list "unterminated`, maskedCommand},
+		{"unparseable with single-quoted env value", `GITHUB_TOKEN='a FAKESECRET' gh )`, maskedCommand},
+		{"unparseable with quoted first word", `'FAKESECRET "unterminated`, maskedCommand},
+		{"unparseable with array assignment", `A[0]=FAKESECRET gh "unterminated`, maskedCommand},
 	}
 
 	for _, tt := range tests {
@@ -289,6 +296,33 @@ func TestCLIAuditMasking_InterceptCompoundCommands(t *testing.T) {
 			assert.Equal(t, tt.wantCommand, cliInfo.Command)
 			assert.Empty(t, cliInfo.Arguments)
 			assertNoFakeSecret(t, cliInfo.Command)
+			assert.NotContains(t, cliInfo.Command, "SECRET")
+		})
+	}
+}
+
+// TestCLIAuditMasking_UnsafeCommandWord verifies that on the argv path a
+// command word that can't be a plain command name (quotes, brackets, '=') is
+// replaced with a placeholder, since it is likely a mis-split value.
+func TestCLIAuditMasking_UnsafeCommandWord(t *testing.T) {
+	tests := []struct {
+		name string
+		argv []string
+	}{
+		{"quoted env value split", []string{"ghp_FAKE\"", "curl", "https://h"}},
+		{"single quote", []string{"FAKESECRET'", "gh"}},
+		{"array assignment", []string{"A[0]=FAKESECRET", "gh", "pr", "list"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			writer := &mockAuditWriter{}
+			postCLIValidation(t, newMaskingCLIHandler(t, false, writer), tt.argv)
+
+			entries := writer.getEntries()
+			require.Len(t, entries, 1)
+			assert.Equal(t, maskedCommand, entries[0].CLI.Command)
+			assertNoFakeSecret(t, entries[0].CLI.Command+" "+strings.Join(entries[0].CLI.Arguments, " "))
 		})
 	}
 }
@@ -430,31 +464,52 @@ func renderLogs(logs *observer.ObservedLogs) string {
 
 // TestCLIMasking_Logs verifies that the policy evaluator's Error log for a
 // failed CLI evaluation and the CEL engine's Debug log record only the masked
-// command, whatever include_argument_values is set to.
+// command, whatever include_argument_values is set to. Requests come from the
+// CLI proxy (argv) or from the intercept path (a raw shell string that
+// parseShellCommand splits on whitespace).
 func TestCLIMasking_Logs(t *testing.T) {
-	requests := []*CLIValidationRequest{
-		{Command: "GITHUB_TOKEN=ghp_FAKE", Arguments: []string{"gh", "pr", "list"}},
-		{Command: "vault", Arguments: []string{"login", "FAKE_SECRET"}},
-		{Command: "mysql", Arguments: []string{"-pFAKE_PASSWORD", "db"}},
-		{Command: "curl", Arguments: []string{"-H", "Authorization: Bearer sk-FAKE"}},
+	interceptHandler := newMaskingInterceptHandler(t, false, nil)
+	fromShell := func(command string) *CLIValidationRequest {
+		return interceptHandler.parseShellCommand(&InterceptRequest{
+			Payload: InterceptPayload{Name: "Bash", Arguments: map[string]any{"command": command}},
+		})
 	}
 
-	for _, req := range requests {
-		t.Run(req.Command+" "+strings.Join(req.Arguments, " "), func(t *testing.T) {
+	tests := []struct {
+		name      string
+		req       *CLIValidationRequest
+		forbidden []string
+	}{
+		{name: "argv env prefix", req: &CLIValidationRequest{Command: "GITHUB_TOKEN=ghp_FAKE", Arguments: []string{"gh", "pr", "list"}}},
+		{name: "argv positional", req: &CLIValidationRequest{Command: "vault", Arguments: []string{"login", "FAKE_SECRET"}}},
+		{name: "argv attached short flag", req: &CLIValidationRequest{Command: "mysql", Arguments: []string{"-pFAKE_PASSWORD", "db"}}},
+		{name: "argv header", req: &CLIValidationRequest{Command: "curl", Arguments: []string{"-H", "Authorization: Bearer sk-FAKE"}}},
+		{name: "shell quoted env value", req: fromShell(`AUTH="Bearer ghp_FAKE" curl https://h`)},
+		{name: "shell quoted env value with space", req: fromShell(`PGPASSWORD="FAKE pass" psql -h db`), forbidden: []string{`pass"`}},
+		{name: "shell quoted header", req: fromShell(`curl -H "Authorization: Bearer ghp_FAKE" https://h`)},
+		{name: "shell pipe", req: fromShell(`echo FAKE_SECRET | docker login --password-stdin`)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			core, logs := observer.New(zapcore.DebugLevel)
 			logger := config.NewSessionLogger(zap.New(core))
 
 			evaluator := &PolicyEvaluator{Logger: logger}
-			evaluator.logCLIEvaluationError(context.Background(), "CEL CLI validation failed", errors.New("boom"), req)
+			evaluator.logCLIEvaluationError(context.Background(), "CEL CLI validation failed", errors.New("boom"), tt.req)
 
 			celEngine, err := NewCELPolicyEngine(context.Background(), logger)
 			require.NoError(t, err)
-			_, err = celEngine.EvaluateCLICommand(context.Background(), req, nil)
+			_, err = celEngine.EvaluateCLICommand(context.Background(), tt.req, nil)
 			require.NoError(t, err)
 
 			require.NotEmpty(t, logs.FilterLevelExact(zapcore.ErrorLevel).All())
 			require.NotEmpty(t, logs.FilterLevelExact(zapcore.DebugLevel).All())
-			assertNoFakeSecret(t, renderLogs(logs))
+			rendered := renderLogs(logs)
+			assertNoFakeSecret(t, rendered)
+			for _, f := range tt.forbidden {
+				assert.NotContains(t, rendered, f)
+			}
 		})
 	}
 }

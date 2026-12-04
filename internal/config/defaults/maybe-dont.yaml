@@ -20,8 +20,8 @@ audit:
   # resource reads the URI without its query string, fragment or userinfo. CLI commands log
   # only the command, up to 3 lowercase subcommand words (e.g. "gh pr merge") and flag names;
   # other words become "[value]", NAME=value env prefixes become "[env]", and compound shell
-  # commands (pipes, &&, $(...), heredocs, export) log only the first command word. AI rule
-  # reasons can quote the command and are not masked.
+  # commands (pipes, &&, $(...), heredocs, export) log only the first command word ("[command]"
+  # if it can't be trusted). AI rule reasons can quote the command and are not masked.
   include_argument_values: true
 
 # Downstream MCP servers configuration

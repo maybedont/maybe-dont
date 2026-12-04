@@ -725,6 +725,8 @@ func TestHandleCLIValidation_AuditEntryMinimalRequest(t *testing.T) {
 		Logger:           sessionLogger,
 		Version:          "1.0.0",
 		AuditWriter:      auditWriter,
+		// Masked, so the combined short flags lose their tail
+		IncludeArgumentValues: false,
 	})
 
 	reqBody := `{"command": "ls", "arguments": ["-la"]}`
@@ -743,7 +745,6 @@ func TestHandleCLIValidation_AuditEntryMinimalRequest(t *testing.T) {
 	// Verify CLI info with minimal data
 	require.NotNil(t, entry.CLI)
 	assert.Equal(t, "ls", entry.CLI.Command)
-	// IncludeArgumentValues is unset (false), so the combined short flags are masked
 	assert.Equal(t, []string{"-l[value]"}, entry.CLI.Arguments)
 	assert.Empty(t, entry.CLI.WorkingDirectory)
 	assert.Nil(t, entry.CLI.ClientInfo, "ClientInfo should be nil when not provided")

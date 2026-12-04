@@ -12,6 +12,9 @@ import (
 const (
 	maskedValue = "[value]"
 	maskedEnv   = "[env]"
+	// maskedCommand replaces a command word that can't be trusted to be a
+	// command name, such as half of a quoted value after a failed parse.
+	maskedCommand = "[command]"
 )
 
 // maxKeptSubcommands is how many leading subcommand words (e.g. "pr merge" in
@@ -27,7 +30,16 @@ var (
 	// envAssignmentWord matches a shell "NAME=value" prefix such as
 	// "GITHUB_TOKEN=... gh pr list".
 	envAssignmentWord = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+
+	// plainCommandWord is the conservative shape a command word must have to
+	// be trusted when the shell parser has failed.
+	plainCommandWord = regexp.MustCompile(`^[A-Za-z0-9._/+-]+$`)
 )
+
+// unsafeCommandChars mark a command word that is likely part of a value that
+// was split or misread (a quoted env value, an array assignment) rather than a
+// command name.
+const unsafeCommandChars = `"'[=`
 
 // maskCLIArgv returns the command and arguments of argv with every argument
 // value removed, for audit entries and logs that must not hold secrets.
@@ -35,6 +47,7 @@ var (
 // The masking is positional, not secret-detecting, so it can't miss a secret
 // that doesn't look like one:
 //   - Leading NAME=value words become "[env]" and the next word is the command.
+//     A command word containing a quote, '[' or '=' becomes "[command]".
 //   - Up to three leading lowercase subcommand words are kept ("gh pr merge").
 //   - Every later positional becomes "[value]".
 //   - "--flag=v" becomes "--flag=[value]"; "-xVALUE" becomes "-x[value]", so
@@ -54,6 +67,9 @@ func maskCLIArgv(argv []string) (command string, args []string) {
 		return "", args
 	}
 	command = argv[i]
+	if strings.ContainsAny(command, unsafeCommandChars) {
+		command = maskedCommand
+	}
 	i++
 
 	for kept := 0; i < len(argv) && kept < maxKeptSubcommands && subcommandWord.MatchString(argv[i]); i++ {
@@ -90,8 +106,13 @@ func maskCLIArgv(argv []string) (command string, args []string) {
 	return command, args
 }
 
-// maskCLIRequest masks a pre-split CLI request (command plus arguments).
+// maskCLIRequest masks a CLI request for logging. Requests from the intercept
+// path are masked from the raw shell string, since their Command and Arguments
+// come from a whitespace split that can cut a quoted value in half.
 func maskCLIRequest(req *CLIValidationRequest) (command string, args []string) {
+	if req.rawShell != "" {
+		return maskShellCommand(req.rawShell)
+	}
 	return maskCLIArgv(append([]string{req.Command}, req.Arguments...))
 }
 
@@ -102,7 +123,8 @@ func maskCLIRequest(req *CLIValidationRequest) (command string, args []string) {
 // single simple command (pipes, lists, subshells, substitutions, heredocs,
 // declarations like export) is recorded as only its first command word, since
 // values can hide in places the argv rule doesn't cover. Unparseable input is
-// treated the same way.
+// treated the same way, but its first word is kept only if it is clearly a
+// plain command name (see firstWordOfUnparsed).
 //
 // This parser is used for audit masking only. CEL still sees the
 // whitespace-split view from parseShellCommand; issue #177 tracks moving CEL
@@ -205,16 +227,29 @@ func firstCommandWord(file *syntax.File) string {
 		}
 		return true
 	})
+	if strings.ContainsAny(word, unsafeCommandChars) {
+		return maskedCommand
+	}
 	return word
 }
 
-// firstWordOfUnparsed returns the first whitespace-separated word that isn't an
-// env assignment, for input the shell parser rejects.
+// firstWordOfUnparsed returns the first command word of input the shell
+// parser rejects. Without a parse, quoting can't be trusted: a quoted env value
+// may span several whitespace fields. So the first non-assignment field is
+// returned only if no earlier field holds a quote or '[' and the field itself
+// looks like a plain command name; otherwise it returns maskedCommand.
 func firstWordOfUnparsed(commandStr string) string {
 	for _, field := range strings.Fields(commandStr) {
-		if !envAssignmentWord.MatchString(field) {
+		if strings.ContainsAny(field, `"'[`) {
+			return maskedCommand
+		}
+		if envAssignmentWord.MatchString(field) {
+			continue
+		}
+		if plainCommandWord.MatchString(field) {
 			return field
 		}
+		return maskedCommand
 	}
 	return ""
 }

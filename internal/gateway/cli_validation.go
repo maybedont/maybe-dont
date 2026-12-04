@@ -26,6 +26,12 @@ type CLIValidationRequest struct {
 
 	// ClientInfo contains optional client environment information for audit attribution.
 	ClientInfo *CLIClientInfo `json:"client_info,omitempty"`
+
+	// rawShell is the unsplit shell command string when the request came from
+	// the intercept path. Command and Arguments are a whitespace split of it
+	// that ignores quoting, so logs mask rawShell instead (see maskCLIRequest).
+	// Unexported so API callers can't set it.
+	rawShell string
 }
 
 // CLIClientInfo contains client environment information collected by the CLI wrapper.

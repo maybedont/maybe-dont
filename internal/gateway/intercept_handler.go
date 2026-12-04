@@ -847,6 +847,7 @@ func (h *InterceptHandler) parseShellCommand(req *InterceptRequest) *CLIValidati
 		Command:          command,
 		Arguments:        args,
 		WorkingDirectory: workingDir,
+		rawShell:         commandStr,
 	}
 }
 

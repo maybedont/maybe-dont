@@ -469,7 +469,8 @@ type AuditConfig struct {
 	// "gh pr merge") and flag names. Every other word becomes "[value]" ("--token=[value]",
 	// "-p[value]"), leading NAME=value env assignments become "[env]", and a compound shell
 	// command (pipes, lists, substitutions, heredocs, export) records only its first command
-	// word. AI rule reasons in the audit log can quote the command and are not masked.
+	// word. A command word that can't be trusted (unparseable quoting) is recorded as
+	// "[command]". AI rule reasons in the audit log can quote the command and are not masked.
 	IncludeArgumentValues *bool `mapstructure:"include_argument_values"`
 }
 
