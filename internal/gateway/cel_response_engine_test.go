@@ -539,9 +539,19 @@ func TestCELResponsePolicyEngine_AuditOnlyMatchSetsAuditModeBypass(t *testing.T)
 			wantRecommended: config.PolicyActionDeny,
 		},
 		{
-			name: "enforced redact wins over audit_only deny",
+			name: "enforced redact applies and audit_only deny is recommended",
 			policies: []config.ResponsePolicy{
 				{Name: "a", Expression: matchSecret, Action: config.PolicyActionDeny, Mode: config.PolicyModeAuditOnly},
+				{Name: "r", Expression: matchSecret, Action: config.PolicyActionRedact},
+			},
+			wantAllowed:     true,
+			wantRedacted:    true,
+			wantRecommended: config.PolicyActionDeny,
+		},
+		{
+			name: "enforced redact with audit_only redact",
+			policies: []config.ResponsePolicy{
+				{Name: "a", Expression: matchSecret, Action: config.PolicyActionRedact, Mode: config.PolicyModeAuditOnly},
 				{Name: "r", Expression: matchSecret, Action: config.PolicyActionRedact},
 			},
 			wantAllowed:     true,

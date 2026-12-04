@@ -372,7 +372,9 @@ func (e *CELResponsePolicyEngine) EvaluateResponse(ctx context.Context, req mcp.
 		case finalAction == "deny":
 			results.RecommendedAction = config.PolicyActionDeny
 		case finalAction == "redact":
-			results.RecommendedAction = config.PolicyActionRedact
+			// An audit_only deny outranks the redact that was applied, as in
+			// the gateway's top-level recommendation.
+			results.RecommendedAction = moreRestrictiveAction(config.PolicyActionRedact, auditOnlyAction)
 		case auditOnlyAction != "":
 			results.AuditModeBypass = true
 			results.RecommendedAction = auditOnlyAction

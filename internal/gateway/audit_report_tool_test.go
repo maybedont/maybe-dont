@@ -409,6 +409,7 @@ func TestGetEntriesForReport_CountsOutcomesOnce(t *testing.T) {
 		wantErrors      int
 		wantFailOpen    int
 		wantAuditOnly   int
+		wantAuditRedact int
 		wantSummaryLine string
 	}{
 		{
@@ -441,6 +442,17 @@ func TestGetEntriesForReport_CountsOutcomesOnce(t *testing.T) {
 			wantAuditOnly:   1,
 			wantSummaryLine: "Success: 1, Denied: 0, Redacted: 0, Errors: 2",
 		},
+		{
+			name: "audit_only deny and redact",
+			fixtures: []auditLogFixture{
+				{id: "mcp-audit-deny", source: "mcp", tool: fixtureGitHubTool, action: "allow", actionReason: "audit_mode", recommendedAction: "deny"},
+				{id: "mcp-audit-redact", source: "mcp", tool: fixtureGitHubTool, action: "allow", actionReason: "audit_mode", recommendedAction: "redact"},
+			},
+			wantSuccess:     2,
+			wantAuditOnly:   1,
+			wantAuditRedact: 1,
+			wantSummaryLine: "Audit-Only Redactions (would be redacted if enabled): 1",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -458,6 +470,7 @@ func TestGetEntriesForReport_CountsOutcomesOnce(t *testing.T) {
 			assert.Equal(t, tt.wantErrors, stats.ErrorCount)
 			assert.Equal(t, tt.wantFailOpen, stats.TimeoutFailures)
 			assert.Equal(t, tt.wantAuditOnly, stats.AuditOnlyDenials)
+			assert.Equal(t, tt.wantAuditRedact, stats.AuditOnlyRedacts)
 			assert.Equal(t, stats.TotalRequests, stats.SuccessCount+stats.DeniedCount+stats.RedactedCount+stats.ErrorCount,
 				"each request is counted in exactly one outcome")
 			assert.Contains(t, handler.prepareEntrySummary(entries, stats), tt.wantSummaryLine)

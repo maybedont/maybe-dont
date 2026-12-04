@@ -51,6 +51,7 @@ type AuditReportStatistics struct {
 	TopClients       map[string]int `json:"top_clients"`
 	DeniedByPolicy   map[string]int `json:"denied_by_policy"`
 	AuditOnlyDenials int            `json:"audit_only_denials"` // Requests that would have been denied if not in audit_only mode
+	AuditOnlyRedacts int            `json:"audit_only_redacts"` // Responses that would have been redacted if not in audit_only mode
 	TimeoutFailures  int            `json:"timeout_failures"`   // Requests that failed open due to policy evaluation timeouts
 	SuccessfulDenies int            `json:"successful_denies"`  // Requests that were correctly denied by enabled policies
 }
@@ -270,7 +271,12 @@ func (h *NativeToolsHandler) getEntriesForReport(ctx context.Context, timeRangeS
 			// This counts requests (not individual rules) that were affected
 			switch ActionReason(entry.Audit.ActionReason) {
 			case ActionReasonAuditMode:
-				stats.AuditOnlyDenials++
+				// audit_mode covers audit_only redacts as well as denies.
+				if entry.Audit.RecommendedAction == string(config.PolicyActionRedact) {
+					stats.AuditOnlyRedacts++
+				} else {
+					stats.AuditOnlyDenials++
+				}
 			case ActionReasonFailOpen:
 				stats.TimeoutFailures++
 			}
@@ -437,6 +443,7 @@ func (h *NativeToolsHandler) prepareEntrySummary(entries []AuditLogEntry, stats 
 	summary += "Policy Effectiveness Metrics:\n"
 	summary += fmt.Sprintf("  - Successful Denials (blocked harmful requests): %d\n", stats.SuccessfulDenies)
 	summary += fmt.Sprintf("  - Audit-Only Denials (would be denied if enabled): %d\n", stats.AuditOnlyDenials)
+	summary += fmt.Sprintf("  - Audit-Only Redactions (would be redacted if enabled): %d\n", stats.AuditOnlyRedacts)
 	summary += fmt.Sprintf("  - Timeout Failures (failed open due to timeouts): %d\n\n", stats.TimeoutFailures)
 
 	// Top tools
@@ -497,7 +504,7 @@ func describeAuditSubject(audit *AuditEntry) (string, any) {
 // collectAuditOnlySamples gathers sample entries where audit-only policies would have denied the request
 func (h *NativeToolsHandler) collectAuditOnlySamples(entries []AuditLogEntry) string {
 	var summary string
-	summary += "\nSample Audit-Only Denials (would be blocked if policies enabled):\n"
+	summary += "\nSample Audit-Only Decisions (would be denied or redacted if policies enabled):\n"
 	count := 0
 
 	for _, entry := range entries {
@@ -744,6 +751,7 @@ func (h *NativeToolsHandler) formatReportAsMarkdown(report *AuditReportResponse,
 	md += "|--------|-------|-------------|\n"
 	md += fmt.Sprintf("| Successful Denials | %d | Harmful requests blocked by enabled policies |\n", report.Statistics.SuccessfulDenies)
 	md += fmt.Sprintf("| Audit-Only Denials | %d | Would be blocked if policies were enabled |\n", report.Statistics.AuditOnlyDenials)
+	md += fmt.Sprintf("| Audit-Only Redactions | %d | Would be redacted if policies were enabled |\n", report.Statistics.AuditOnlyRedacts)
 	md += fmt.Sprintf("| Timeout Failures | %d | Failed open due to policy evaluation timeouts |\n\n", report.Statistics.TimeoutFailures)
 
 	if len(report.Concerns) > 0 {

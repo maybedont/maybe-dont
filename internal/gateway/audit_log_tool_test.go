@@ -906,8 +906,9 @@ type auditLogFixture struct {
 	action       string
 	actionReason string
 	// downstreamError is the downstream_error class of a call that couldn't complete.
-	downstreamError string
-	age             time.Duration
+	downstreamError   string
+	recommendedAction string
+	age               time.Duration
 	// requestValidation is optional validation detail, e.g. AI results on an async_completion row.
 	requestValidation *AuditValidationInfo
 }
@@ -932,6 +933,7 @@ func writeDirectAuditLog(t *testing.T, fixtures []auditLogFixture) string {
 			Action:            f.action,
 			ActionReason:      f.actionReason,
 			DownstreamError:   DownstreamErrorClass(f.downstreamError),
+			RecommendedAction: f.recommendedAction,
 		}
 		line, err := json.Marshal(entry)
 		require.NoError(t, err)

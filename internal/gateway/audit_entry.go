@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"time"
+
+	"github.com/maybedont/maybe-dont/internal/config"
 )
 
 // AuditAIProvider contains AI provider metadata for audit logging.
@@ -76,6 +78,10 @@ const (
 	// DownstreamErrorSessionExpired means the caller's gateway session was
 	// missing or gone before the downstream could be reached.
 	DownstreamErrorSessionExpired DownstreamErrorClass = "session_expired"
+	// DownstreamErrorNotConnected means the gateway did not try to connect:
+	// the downstream is not configured, or a pass-through downstream has not
+	// been connected for this session yet.
+	DownstreamErrorNotConnected DownstreamErrorClass = "not_connected"
 	// DownstreamErrorConnect means the downstream server could not be
 	// connected for the caller's session.
 	DownstreamErrorConnect DownstreamErrorClass = "connect"
@@ -305,11 +311,14 @@ func (ac *AuditContext) Finalize() *AuditEntry {
 // It waits for both request and response AI completions if they are registered,
 // then calculates the final duration and returns the completed entry.
 func (ac *AuditContext) FinalizeAsync() *AuditEntry {
+	lateAuditOnlyDeny := false
+
 	// Wait for async request AI results
 	if ac.requestAICompletion != nil {
 		completion := <-ac.requestAICompletion
 		if completion.AIDetails != nil {
 			ac.SetRequestValidationAI(completion.AIDetails)
+			lateAuditOnlyDeny = lateAuditOnlyDeny || hasAuditOnlyDeny(completion.AIDetails)
 		}
 	}
 
@@ -318,11 +327,34 @@ func (ac *AuditContext) FinalizeAsync() *AuditEntry {
 		completion := <-ac.responseAICompletion
 		if completion.AIDetails != nil {
 			ac.SetResponseValidationAI(completion.AIDetails)
+			lateAuditOnlyDeny = lateAuditOnlyDeny || hasAuditOnlyDeny(completion.AIDetails)
 		}
+	}
+
+	// audit_only AI rules that finish after the response is sent never set
+	// AuditModeBypass, so the actions were set as a plain allow. This entry
+	// isn't written until they finish, so record the deny they would have
+	// made. Any other outcome (deny, redact, fail_open, audit_mode, or no
+	// recommendation after a validation error) is kept.
+	plainAllow := ac.entry.Action == string(config.PolicyActionAllow) && ac.entry.ActionReason == "" &&
+		ac.entry.RecommendedAction == string(config.PolicyActionAllow)
+	if lateAuditOnlyDeny && plainAllow {
+		ac.entry.RecommendedAction = string(config.PolicyActionDeny)
+		ac.entry.ActionReason = string(ActionReasonAuditMode)
 	}
 
 	// Finalize with the updated results
 	return ac.Finalize()
+}
+
+// hasAuditOnlyDeny reports whether an audit_only AI rule returned deny.
+func hasAuditOnlyDeny(details *AuditAIResult) bool {
+	for _, r := range details.Results {
+		if r.Mode == string(config.PolicyModeAuditOnly) && r.Result == string(config.PolicyActionDeny) {
+			return true
+		}
+	}
+	return false
 }
 
 // Entry returns the current audit entry (for inspection)

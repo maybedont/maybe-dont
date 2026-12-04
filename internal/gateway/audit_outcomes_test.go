@@ -92,7 +92,9 @@ func TestE2E_DownstreamFailureWritesAuditEntry(t *testing.T) {
 		priorEntries  int
 		wantErrorText string
 		wantClass     string
-		wantDuration  bool
+		// wantRecommended is empty when recommended_action must be omitted.
+		wantRecommended string
+		wantDuration    bool
 	}{
 		{
 			name: "downstream JSON-RPC error",
@@ -101,9 +103,10 @@ func TestE2E_DownstreamFailureWritesAuditEntry(t *testing.T) {
 				gw := startE2EGateway(t, yaml)
 				return gw, "remote__reject", gw.connect(t, nil), ts.Listener.Addr().String()
 			},
-			wantErrorText: e2eDownstreamRejection,
-			wantClass:     "call",
-			wantDuration:  true,
+			wantErrorText:   e2eDownstreamRejection,
+			wantClass:       "call",
+			wantRecommended: "allow",
+			wantDuration:    true,
 		},
 		{
 			name: "transport failure after downstream closes",
@@ -119,10 +122,11 @@ func TestE2E_DownstreamFailureWritesAuditEntry(t *testing.T) {
 				ts.Close()
 				return gw, "remote__echo", c, ts.Listener.Addr().String()
 			},
-			priorEntries:  1,
-			wantErrorText: "call to downstream server 'remote' failed",
-			wantClass:     "call",
-			wantDuration:  true,
+			priorEntries:    1,
+			wantErrorText:   "call to downstream server 'remote' failed",
+			wantClass:       "call",
+			wantRecommended: "allow",
+			wantDuration:    true,
 		},
 		{
 			name: "connect refused on a new session",
@@ -135,8 +139,27 @@ func TestE2E_DownstreamFailureWritesAuditEntry(t *testing.T) {
 				ts.Close()
 				return gw, "remote__echo", gw.connect(t, nil), ts.Listener.Addr().String()
 			},
-			wantErrorText: "failed to connect to downstream server 'remote'",
-			wantClass:     "connect",
+			wantErrorText:   "failed to connect to downstream server 'remote'",
+			wantClass:       "connect",
+			wantRecommended: "allow",
+		},
+		{
+			name: "pass-through downstream not connected for the session",
+			setup: func(t *testing.T) (*e2eGateway, string, *client.Client, string) {
+				ts, yaml := startSecretURLDownstream(t, "secure", true)
+				gw := startE2EGateway(t, yaml)
+				// Another session discovers the pass-through tools with
+				// credentials, so they exist for a session that has none.
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				_, err := callTool(ctx, gw.connect(t, map[string]string{e2ePassThroughHeader: "s3cret"}), "secure__echo", map[string]any{"message": "hi"})
+				require.NoError(t, err)
+				return gw, "secure__echo", gw.connect(t, nil), ts.Listener.Addr().String()
+			},
+			priorEntries:    1,
+			wantErrorText:   "not connected for this session",
+			wantClass:       "not_connected",
+			wantRecommended: "allow",
 		},
 		{
 			name: "validation chain error",
@@ -150,6 +173,7 @@ func TestE2E_DownstreamFailureWritesAuditEntry(t *testing.T) {
 			},
 			wantErrorText: "request validation failed",
 			wantClass:     "validation",
+			// Evaluation didn't complete, so there is no recommendation.
 		},
 	}
 
@@ -159,9 +183,8 @@ func TestE2E_DownstreamFailureWritesAuditEntry(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
-			_, err := callTool(ctx, c, tool, map[string]any{"message": "hi"})
-			require.Error(t, err)
-			require.Contains(t, err.Error(), tt.wantErrorText)
+			res, err := callTool(ctx, c, tool, map[string]any{"message": "hi"})
+			require.Contains(t, callErrorText(t, res, err), tt.wantErrorText)
 
 			entries := waitForAuditEntries(t, gw, tool, tt.priorEntries+1)
 			for _, prior := range entries[:tt.priorEntries] {
@@ -169,7 +192,11 @@ func TestE2E_DownstreamFailureWritesAuditEntry(t *testing.T) {
 			}
 			entry := entries[tt.priorEntries]
 			assert.Equal(t, "allow", entry["action"])
-			assert.Equal(t, "allow", entry["recommended_action"])
+			if tt.wantRecommended == "" {
+				assert.NotContains(t, entry, "recommended_action")
+			} else {
+				assert.Equal(t, tt.wantRecommended, entry["recommended_action"])
+			}
 			assert.NotContains(t, entry, "action_reason")
 			assert.Equal(t, tt.wantClass, entry["downstream_error"])
 
@@ -180,7 +207,151 @@ func TestE2E_DownstreamFailureWritesAuditEntry(t *testing.T) {
 				assert.NotContains(t, toolInfo, "duration_ms", "duration is only set when the downstream call was attempted")
 			}
 
-			requireSafeAuditEntry(t, entry, addr, e2eDownstreamRejection, e2eInjectedValidationFailure)
+			requireSafeAuditEntry(t, entry, addr, e2eDownstreamRejection, e2eInjectedValidationFailure, "s3cret")
+		})
+	}
+}
+
+// callErrorText returns the error an agent sees for a failed call, whether
+// it came back as a JSON-RPC error or as a tool result with isError set.
+func callErrorText(t *testing.T, res *mcp.CallToolResult, err error) string {
+	t.Helper()
+	if err != nil {
+		return err.Error()
+	}
+	require.True(t, res.IsError, "expected the call to fail")
+	return toolText(t, res)
+}
+
+// TestE2E_ValidationChainErrorOnDeniedCall verifies that when one request
+// validation handler errors but another denies the call, the entry is a plain
+// request deny: no downstream_error, since policy blocked the call.
+func TestE2E_ValidationChainErrorOnDeniedCall(t *testing.T) {
+	_, yaml := startSecretURLDownstream(t, "remote", false)
+	gw := startE2EGateway(t, yaml)
+	gw.gw.validationChain.handlers = append(gw.gw.validationChain.handlers, failingToolValidationHandler{})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	res, err := callTool(ctx, gw.connect(t, nil), "remote__blocked", nil)
+	require.Contains(t, callErrorText(t, res, err), "request validation failed")
+
+	entry := waitForAuditEntries(t, gw, "remote__blocked", 1)[0]
+	assert.Equal(t, "deny", entry["recommended_action"])
+	assert.Equal(t, "deny", entry["action"])
+	assert.Equal(t, "request_policy", entry["action_reason"])
+	assert.NotContains(t, entry, "downstream_error")
+}
+
+// TestE2E_AuditOnlyAIPhaseDenyReachesTopLevelFields verifies that when every
+// AI rule in a phase is audit_only, so the rules finish after the response is
+// sent, a deny still reaches the single MCP audit entry as
+// recommended_action=deny and action_reason=audit_mode, and an allow leaves
+// the entry a plain allow.
+func TestE2E_AuditOnlyAIPhaseDenyReachesTopLevelFields(t *testing.T) {
+	const aiRule = `rules:
+  - name: e2e-ai-rule
+    prompt: Is this safe?
+    action: deny
+    message: e2e AI rule
+`
+	const requestAIAuditOnly = `request_validation:
+  cel:
+    enabled: false
+  ai:
+    enabled: true
+    mode: audit_only
+    rules_file: ai_rules.yaml
+`
+	const responseAIAuditOnly = `response_validation:
+  cel:
+    enabled: false
+  ai:
+    enabled: true
+    mode: audit_only
+    rules_file: ai_rules.yaml
+`
+	tests := []struct {
+		name              string
+		requestValidation string
+		extraConfig       string
+		requestPhase      bool
+		aiAllows          bool
+		wantRecommended   string
+		wantReason        string
+	}{
+		{name: "request phase deny", requestValidation: requestAIAuditOnly, requestPhase: true, wantRecommended: "deny", wantReason: "audit_mode"},
+		{name: "response phase deny", extraConfig: responseAIAuditOnly, wantRecommended: "deny", wantReason: "audit_mode"},
+		{name: "request phase allow", requestValidation: requestAIAuditOnly, requestPhase: true, aiAllows: true, wantRecommended: "allow"},
+		{name: "response phase allow", extraConfig: responseAIAuditOnly, aiAllows: true, wantRecommended: "allow"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, yaml := startSecretURLDownstream(t, "remote", false)
+			mock := NewMockAIProviderClient()
+			verdict := fmt.Sprintf(`{"allowed":%t,"message":"e2e verdict","redacted_content":""}`, tt.aiAllows)
+			mock.SetResponse(AICompletionResult{ParsedJSON: json.RawMessage(verdict)})
+			// The delay keeps the rules running after the call returns.
+			mock.SetDelay(100 * time.Millisecond)
+			gw := startE2EGatewayWithOptions(t, e2eGatewayOptions{
+				downstreams:       yaml,
+				requestValidation: tt.requestValidation,
+				extraConfig:       tt.extraConfig + e2eAIConfig,
+				files:             map[string]string{"ai_rules.yaml": aiRule},
+				beforeStart: func(gw *Gateway) {
+					if tt.requestPhase {
+						gw.aiPolicyEngine.providerClient = mock
+					} else {
+						gw.aiResponsePolicyEngine.providerClient = mock
+					}
+				},
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			res, err := callTool(ctx, gw.connect(t, nil), "remote__echo", map[string]any{"message": "hi"})
+			require.NoError(t, err)
+			require.Contains(t, toolText(t, res), "remote echo: hi")
+
+			entry := waitForAuditEntries(t, gw, "remote__echo", 1)[0]
+			assert.Equal(t, tt.wantRecommended, entry["recommended_action"])
+			assert.Equal(t, "allow", entry["action"])
+			if tt.wantReason == "" {
+				assert.NotContains(t, entry, "action_reason")
+			} else {
+				assert.Equal(t, tt.wantReason, entry["action_reason"])
+			}
+		})
+	}
+}
+
+// TestDeriveAllowedAuditActions_RedactWithAuditOnlyDeny verifies that a
+// redacted response recommends deny when an audit_only rule in either phase
+// would have denied, so the request and response phases rank the same way.
+func TestDeriveAllowedAuditActions_RedactWithAuditOnlyDeny(t *testing.T) {
+	redacted := "[R]"
+	tests := []struct {
+		name     string
+		request  ValidationResults
+		response ResponseValidationResults
+	}{
+		{
+			name:     "request audit_only deny and response redact",
+			request:  ValidationResults{Allowed: true, AuditModeBypass: true, RecommendedAction: config.PolicyActionDeny},
+			response: ResponseValidationResults{Allowed: true, RedactedContent: &redacted, RecommendedAction: config.PolicyActionRedact},
+		},
+		{
+			name:     "response redact and response audit_only deny",
+			request:  ValidationResults{Allowed: true, RecommendedAction: config.PolicyActionAllow},
+			response: ResponseValidationResults{Allowed: true, RedactedContent: &redacted, RecommendedAction: config.PolicyActionDeny},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			recommended, action, reason := deriveAllowedAuditActions(tt.request, &tt.response)
+			assert.Equal(t, "deny", recommended)
+			assert.Equal(t, "redact", action)
+			assert.Equal(t, ActionReasonResponsePolicy, reason)
 		})
 	}
 }
@@ -397,6 +568,28 @@ func TestE2E_ResponseValidationReachesTopLevelAuditFields(t *testing.T) {
 			wantRecommended: "deny",
 			wantAction:      "allow",
 			wantReason:      "audit_mode",
+		},
+		{
+			name:        "enforced CEL redact and audit_only response deny",
+			tool:        "remote__echo",
+			responseCEL: "enforce",
+			files: map[string]string{"cel_response_rules.yaml": `rules:
+  - name: redact-echo
+    expression: response.content[0].text.contains("echo")
+    action: redact
+    message: echo redacted
+    redaction_pattern: "echo"
+    redaction_replacement: "[R]"
+  - name: audit-deny-echo
+    expression: response.content[0].text.contains("hi")
+    action: deny
+    mode: audit_only
+    message: would deny
+`},
+			wantText:        "remote [R]: hi",
+			wantRecommended: "deny",
+			wantAction:      "redact",
+			wantReason:      "response_policy",
 		},
 		{
 			name:              "request audit_mode and response redact",

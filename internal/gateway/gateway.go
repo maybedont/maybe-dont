@@ -501,9 +501,15 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 	}
 
 	if validationErr != nil {
-		// The call is never sent downstream. Partial results above still say
-		// what policy decided; downstream_error says why the call stopped.
-		audit.SetDownstreamError(DownstreamErrorValidation)
+		// The call is never sent downstream. If a handler that succeeded
+		// denied it, that is a plain request deny. Otherwise policy allowed
+		// it, but evaluation didn't complete, so there is no recommendation,
+		// and downstream_error says why the call stopped.
+		if validationResults.Allowed {
+			_, action, reason := deriveAllowedAuditActions(validationResults, nil)
+			audit.SetActions("", action, reason)
+			audit.SetDownstreamError(DownstreamErrorValidation)
+		}
 		return nil, fmt.Errorf("request validation failed: %v", validationErr)
 	}
 
@@ -537,11 +543,7 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 	// Get the appropriate client for this session
 	clientInfo, err := g.getOrConnectSessionClient(ctx, sessionID, clientName)
 	if err != nil {
-		if IsSessionExpiredError(err) {
-			audit.SetDownstreamError(DownstreamErrorSessionExpired)
-		} else {
-			audit.SetDownstreamError(DownstreamErrorConnect)
-		}
+		audit.SetDownstreamError(sessionClientErrorClass(err))
 		// Every error from getOrConnectSessionClient is safe for the agent
 		// and says what failed, session expiry included, so it passes
 		// through unwrapped.
@@ -681,6 +683,21 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 	return result, nil
 }
 
+// sessionClientErrorClass classifies an error from getOrConnectSessionClient.
+// Anything other than an expired session or a downstream the gateway did not
+// try to connect is a failed connect attempt.
+func sessionClientErrorClass(err error) DownstreamErrorClass {
+	var notConnected *DownstreamNotConnectedError
+	switch {
+	case IsSessionExpiredError(err):
+		return DownstreamErrorSessionExpired
+	case errors.As(err, &notConnected):
+		return DownstreamErrorNotConnected
+	default:
+		return DownstreamErrorConnect
+	}
+}
+
 // deriveAllowedAuditActions returns the top-level recommended_action, action and
 // action_reason for a tool call that neither phase denied. response is nil when
 // response validation did not run.
@@ -689,7 +706,7 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 // Otherwise fail_open outranks audit_mode in either phase, as in
 // DeriveAuditActionReason. The recommendation is what full enforcement would
 // have done: unknown after a fail-open, deny for an audit_only request deny,
-// then the response phase's redact or audit_only recommendation.
+// then the response phase's most restrictive recommendation.
 func deriveAllowedAuditActions(request ValidationResults, response *ResponseValidationResults) (recommended, action string, reason ActionReason) {
 	var resp ResponseValidationResults
 	if response != nil {
@@ -705,7 +722,8 @@ func deriveAllowedAuditActions(request ValidationResults, response *ResponseVali
 	case request.AuditModeBypass:
 		recommended = string(request.RecommendedAction)
 	case redacted:
-		recommended = string(config.PolicyActionRedact)
+		// An audit_only response deny outranks the redact that was applied.
+		recommended = string(moreRestrictiveAction(config.PolicyActionRedact, resp.RecommendedAction))
 	case resp.AuditModeBypass:
 		recommended = string(resp.RecommendedAction)
 	default:
