@@ -69,7 +69,7 @@ func WriteDefaultsIfMissing(configDir string) ([]string, error) {
 		// Config exists, user has their own setup - don't write anything
 		return nil, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("cannot access config file %s: %w", mainConfigPath, err)
+		return nil, fmt.Errorf("cannot access config file: %w", err)
 	}
 
 	// Main config doesn't exist - this is a fresh install, write all defaults

@@ -1310,7 +1310,7 @@ func LoadConfig(configDir, configFileName string) (*Config, error) {
 	// a permission problem fails startup instead of silently skipping the file.
 	configFilePath := filepath.Join(resolvedConfigDir, configName+".yaml")
 	if _, err := os.Stat(configFilePath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("cannot access config file %s: %w", configFilePath, err)
+		return nil, fmt.Errorf("cannot access config file: %w", err)
 	}
 
 	// A missing config file is fine because the gateway can be configured entirely
