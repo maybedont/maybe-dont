@@ -31,6 +31,18 @@ func (e *PolicyEvaluator) EvaluateCLICommand(ctx context.Context, req *CLIValida
 	return e.evaluateCLICommandWithBudget(ctx, req, nil)
 }
 
+// logCLIEvaluationError logs an engine failure for a CLI command. Only the
+// masked command and flag names are logged since the raw command can carry
+// secrets, regardless of the audit include_argument_values setting.
+func (e *PolicyEvaluator) logCLIEvaluationError(ctx context.Context, msg string, err error, req *CLIValidationRequest) {
+	command, args := maskCLIRequest(req)
+	e.Logger.Error(ctx, msg,
+		zap.Error(err),
+		zap.String("command", command),
+		zap.Strings("argument_flags", args),
+	)
+}
+
 // EvaluateShellCommand evaluates a shell tool as both a CLI command and an MCP tool call
 // under a single shared blocking budget, ensuring the combined evaluation respects the
 // configured MaxBlockingMs limit.
@@ -111,10 +123,7 @@ func (e *PolicyEvaluator) evaluateCLICommandWithBudget(ctx context.Context, req 
 	if e.CELEngine != nil {
 		celResults, err := e.CELEngine.EvaluateCLICommand(ctx, req, budget)
 		if err != nil {
-			e.Logger.Error(ctx, "CEL CLI validation failed",
-				zap.Error(err),
-				zap.String("command", req.Command),
-			)
+			e.logCLIEvaluationError(ctx, "CEL CLI validation failed", err, req)
 			finalResults.FailedOpen = true
 		} else {
 			mergeEngineResults(&finalResults, celResults)
@@ -124,10 +133,7 @@ func (e *PolicyEvaluator) evaluateCLICommandWithBudget(ctx context.Context, req 
 	if e.AIEngine != nil {
 		aiResults, err := e.AIEngine.EvaluateCLICommand(ctx, req, budget)
 		if err != nil {
-			e.Logger.Error(ctx, "AI CLI validation failed",
-				zap.Error(err),
-				zap.String("command", req.Command),
-			)
+			e.logCLIEvaluationError(ctx, "AI CLI validation failed", err, req)
 			finalResults.FailedOpen = true
 		} else {
 			mergeEngineResults(&finalResults, aiResults)
