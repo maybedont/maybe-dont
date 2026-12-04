@@ -3,6 +3,8 @@ package gateway
 import (
 	"time"
 
+	"github.com/mark3labs/mcp-go/mcp"
+
 	"github.com/maybedont/maybe-dont/internal/config"
 )
 
@@ -28,10 +30,15 @@ func NewAuditAIProvider(info AIProviderInfo) *AuditAIProvider {
 	}
 }
 
-// AuditEntry represents a single consolidated audit log entry for a tool call, CLI validation, or action validation
+// AuditEntry represents a single consolidated audit log entry for an MCP request (tool call,
+// prompt get or resource read), CLI validation, or action validation
 type AuditEntry struct {
 	// Source identifies which validation path produced this entry: "mcp", "cli", or "action"
 	Source string `json:"source,omitempty"`
+
+	// Method is the MCP method for source "mcp" entries: tools/call,
+	// prompts/get or resources/read. Empty for other sources.
+	Method string `json:"method,omitempty"`
 
 	// Temporal fields - all in RFC3339Nano format
 	ValidationStarted string `json:"validation_started"` // When we received the tool call and began validation
@@ -39,6 +46,14 @@ type AuditEntry struct {
 
 	// Tool is populated for MCP tool calls and action validations (nil for CLI validations).
 	Tool *AuditToolInfo `json:"tool,omitempty"`
+
+	// Prompt is populated for prompts/get. Prompts are audited but not
+	// policy-checked.
+	Prompt *AuditPromptInfo `json:"prompt,omitempty"`
+
+	// Resource is populated for resources/read, of a resource or a resource
+	// template. Resources are audited but not policy-checked.
+	Resource *AuditResourceInfo `json:"resource,omitempty"`
 
 	// CLI is populated for CLI command validations (nil for MCP tool calls and action validations).
 	CLI *AuditCLIInfo `json:"cli,omitempty"`
@@ -58,8 +73,8 @@ type AuditEntry struct {
 	Action            string `json:"action"`                       // allow, deny or redact
 	ActionReason      string `json:"action_reason,omitempty"`      // request_policy, response_policy, audit_mode, fail_open
 
-	// DownstreamError is set when the gateway allowed a tool call but could not
-	// complete it. It holds a DownstreamErrorClass, never the error text, which
+	// DownstreamError is set when the gateway allowed a tool call, prompt get
+	// or resource read but could not complete it. It holds a DownstreamErrorClass, never the error text, which
 	// can carry downstream URLs, credentials or addresses.
 	DownstreamError DownstreamErrorClass `json:"downstream_error,omitempty"`
 
@@ -102,6 +117,24 @@ type AuditToolInfo struct {
 	Params     map[string]interface{} `json:"params,omitempty"`
 	CalledAt   string                 `json:"called_at,omitempty"`   // When downstream tool was invoked (omitted if denied)
 	DurationMs *int64                 `json:"duration_ms,omitempty"` // Downstream call duration (omitted if denied)
+}
+
+// AuditPromptInfo identifies a prompts/get request.
+type AuditPromptInfo struct {
+	Name   string `json:"name"` // Prefixed prompt name, as the agent sent it
+	Client string `json:"client"`
+	// Arguments follow audit.include_argument_values like tool params: values
+	// are replaced with "[redacted]" when it is false.
+	Arguments map[string]interface{} `json:"arguments,omitempty"`
+}
+
+// AuditResourceInfo identifies a resources/read request.
+type AuditResourceInfo struct {
+	// URI is the prefixed URI as the agent sent it. When
+	// audit.include_argument_values is false it is recorded without query
+	// string, fragment or userinfo, where templated URIs carry tokens.
+	URI    string `json:"uri"`
+	Client string `json:"client"`
 }
 
 // AuditCLIInfo contains information about a CLI command validation.
@@ -182,16 +215,44 @@ type AuditContext struct {
 
 // NewAuditContext creates a new audit context for an MCP tool call
 func NewAuditContext(prefixedToolName, clientName, toolName, sessionID, clientIP, requestID string) *AuditContext {
+	ac := newMCPAuditContext(mcp.MethodToolsCall, sessionID, clientIP, requestID)
+	ac.entry.Tool = &AuditToolInfo{
+		Name:         toolName,
+		Client:       clientName,
+		PrefixedName: prefixedToolName,
+	}
+	return ac
+}
+
+// NewPromptAuditContext creates an audit context for a prompts/get request.
+// No policy checks prompts, so the action is allow with no recommendation;
+// arguments must already follow audit.include_argument_values.
+func NewPromptAuditContext(prefixedName, clientName string, arguments map[string]interface{}, sessionID string) *AuditContext {
+	ac := newMCPAuditContext(mcp.MethodPromptsGet, sessionID, "", "")
+	ac.entry.Prompt = &AuditPromptInfo{Name: prefixedName, Client: clientName, Arguments: arguments}
+	ac.entry.Action = string(config.PolicyActionAllow)
+	return ac
+}
+
+// NewResourceAuditContext creates an audit context for a resources/read
+// request. No policy checks resources, so the action is allow with no
+// recommendation; uri must already follow audit.include_argument_values.
+func NewResourceAuditContext(uri, clientName, sessionID string) *AuditContext {
+	ac := newMCPAuditContext(mcp.MethodResourcesRead, sessionID, "", "")
+	ac.entry.Resource = &AuditResourceInfo{URI: uri, Client: clientName}
+	ac.entry.Action = string(config.PolicyActionAllow)
+	return ac
+}
+
+// newMCPAuditContext creates the parts of an audit context shared by every
+// MCP method.
+func newMCPAuditContext(method mcp.MCPMethod, sessionID, clientIP, requestID string) *AuditContext {
 	now := time.Now().UTC()
 	return &AuditContext{
 		entry: &AuditEntry{
 			Source:            "mcp",
+			Method:            string(method),
 			ValidationStarted: now.Format(time.RFC3339Nano),
-			Tool: &AuditToolInfo{
-				Name:         toolName,
-				Client:       clientName,
-				PrefixedName: prefixedToolName,
-			},
 			UpstreamRequest: UpstreamRequestInfo{
 				RequestID: requestID,
 				SessionID: sessionID,
@@ -199,6 +260,22 @@ func NewAuditContext(prefixedToolName, clientName, toolName, sessionID, clientIP
 			},
 		},
 		validationStart: now,
+	}
+}
+
+// subject names what the entry is about, for debug logs: the prefixed tool
+// or prompt name, or the resource URI without query string, fragment or
+// userinfo, which can hold tokens and never belong in the gateway log.
+func (ac *AuditContext) subject() string {
+	switch {
+	case ac.entry.Tool != nil:
+		return ac.entry.Tool.PrefixedName
+	case ac.entry.Prompt != nil:
+		return ac.entry.Prompt.Name
+	case ac.entry.Resource != nil:
+		return redactResourceURI(ac.entry.Resource.URI)
+	default:
+		return ""
 	}
 }
 

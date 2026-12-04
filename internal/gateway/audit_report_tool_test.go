@@ -515,3 +515,29 @@ func TestGetEntriesForReport_CountsOutcomesOnce(t *testing.T) {
 		})
 	}
 }
+
+// TestGetEntriesForReport_CountsPromptAndResourceEntries verifies that prompt
+// gets and resource reads count as requests with their outcome and toward
+// their downstream client, but not toward the tool stats.
+func TestGetEntriesForReport_CountsPromptAndResourceEntries(t *testing.T) {
+	auditPath := writeDirectAuditLog(t, []auditLogFixture{
+		{id: "tool", source: "mcp", method: "tools/call", tool: fixtureGitHubTool, action: "allow"},
+		{id: "prompt", source: "mcp", method: "prompts/get", prompt: &AuditPromptInfo{Name: "docs__greet", Client: "docs"}, action: "allow"},
+		{id: "resource", source: "mcp", method: "resources/read", resource: &AuditResourceInfo{URI: "docs__test://x", Client: "docs"}, action: "allow"},
+		{id: "resource-failed", source: "mcp", method: "resources/read", resource: &AuditResourceInfo{URI: "docs__test://y", Client: "docs"}, action: "allow", downstreamError: "call"},
+	})
+	cfg := &config.Config{}
+	cfg.NativeTools.AuditReport.Enabled = true
+	cfg.NativeTools.AuditReport.MaxEntries = 1000
+	handler := NewNativeToolsHandler(cfg, newTestLogger(t), auditPath)
+
+	_, stats, err := handler.getEntriesForReport(context.Background(), "7d")
+	require.NoError(t, err)
+	assert.Equal(t, 4, stats.TotalRequests)
+	assert.Equal(t, 3, stats.SuccessCount)
+	assert.Equal(t, 1, stats.ErrorCount)
+	assert.Equal(t, map[string]int{"github__create_issue": 1}, stats.TopTools)
+	assert.Equal(t, 1, stats.UniqueTools)
+	assert.Equal(t, map[string]int{"github": 1, "docs": 3}, stats.TopClients)
+	assert.Equal(t, 2, stats.UniqueClients)
+}

@@ -318,4 +318,6 @@ func TestDefaultConfigContent(t *testing.T) {
 	require.Contains(t, configStr, "request_validation:", "Should contain request_validation section")
 	require.Contains(t, configStr, "response_validation:", "Should contain response_validation section")
 	require.Contains(t, configStr, "native_tools:", "Should contain native_tools section")
+	require.Contains(t, configStr, "expose_prompts:", "Should document expose_prompts")
+	require.Contains(t, configStr, "expose_resources:", "Should document expose_resources")
 }
