@@ -743,7 +743,8 @@ func TestHandleCLIValidation_AuditEntryMinimalRequest(t *testing.T) {
 	// Verify CLI info with minimal data
 	require.NotNil(t, entry.CLI)
 	assert.Equal(t, "ls", entry.CLI.Command)
-	assert.Equal(t, []string{"-la"}, entry.CLI.Arguments)
+	// IncludeArgumentValues is unset (false), so the combined short flags are masked
+	assert.Equal(t, []string{"-l[value]"}, entry.CLI.Arguments)
 	assert.Empty(t, entry.CLI.WorkingDirectory)
 	assert.Nil(t, entry.CLI.ClientInfo, "ClientInfo should be nil when not provided")
 
@@ -772,7 +773,7 @@ func TestHandleCLIValidation_AuditArgumentRedaction(t *testing.T) {
 			name:             "redacted when false",
 			includeArgValues: false,
 			inputArgs:        []string{"pr", "create", "--title", "fix bug", "--body", "details"},
-			// extractCLIArgumentFlags keeps flags and positional args but redacts flag values
+			// maskCLIArgv keeps the subcommand path and flag names but masks flag values
 			expectedAuditArgs: []string{"pr", "create", "--title", "[value]", "--body", "[value]"},
 		},
 		{
