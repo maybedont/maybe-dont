@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/maybedont/maybe-dont/internal/config"
+	"github.com/maybedont/maybe-dont/internal/redact"
 )
 
 // Anthropic API version header.
@@ -89,7 +89,7 @@ func (p *anthropicProvider) doGenerate(ctx context.Context, req AIRequest) (AICo
 			Category:  ErrCategoryInvalidRequest,
 			Message:   "failed to create HTTP request",
 			Retryable: false,
-			Cause:     err,
+			Cause:     redact.Error(err),
 		}
 	}
 
@@ -106,7 +106,7 @@ func (p *anthropicProvider) doGenerate(ctx context.Context, req AIRequest) (AICo
 	// Execute request
 	resp, err := p.httpClient.Do(httpReq)
 	if err != nil {
-		return AICompletionResult{}, 0, p.normalizeError(err, 0)
+		return AICompletionResult{}, 0, newProviderRequestError("Anthropic", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -117,7 +117,7 @@ func (p *anthropicProvider) doGenerate(ctx context.Context, req AIRequest) (AICo
 			Category:  ErrCategoryAPIError,
 			Message:   "failed to read response body",
 			Retryable: false,
-			Cause:     err,
+			Cause:     redact.Error(err),
 		}
 	}
 
@@ -128,7 +128,7 @@ func (p *anthropicProvider) doGenerate(ctx context.Context, req AIRequest) (AICo
 	if resp.StatusCode != http.StatusOK {
 		// Include rate limit info in result even on error (useful for 429s)
 		result := AICompletionResult{RateLimitInfo: rateLimitInfo}
-		return result, resp.StatusCode, p.normalizeError(fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody)), resp.StatusCode)
+		return result, resp.StatusCode, anthropicStatusError(resp.StatusCode, respBody)
 	}
 
 	// Parse response body
@@ -291,85 +291,14 @@ func (p *anthropicProvider) parseRateLimitHeaders(resp *http.Response) *RateLimi
 	return info
 }
 
-// normalizeError converts HTTP errors to AIProviderError with appropriate categories.
-func (p *anthropicProvider) normalizeError(err error, statusCode int) *AIProviderError {
-	// Check for context errors first
-	if errors.Is(err, context.DeadlineExceeded) {
-		return &AIProviderError{
-			Category:  ErrCategoryTimeout,
-			Message:   "request to Anthropic timed out",
-			Retryable: false,
-			Cause:     err,
-		}
+// anthropicStatusError is newProviderStatusError plus Anthropic's 529, which
+// means the API is overloaded and is worth retrying like a rate limit.
+func anthropicStatusError(statusCode int, body []byte) *AIProviderError {
+	providerErr := newProviderStatusError(statusCode, body)
+	if statusCode == 529 {
+		providerErr.Category, providerErr.Message, providerErr.Retryable = ErrCategoryRateLimited, "Anthropic API overloaded", true
 	}
-	if errors.Is(err, context.Canceled) {
-		return &AIProviderError{
-			Category:  ErrCategoryCanceled,
-			Message:   "request was canceled",
-			Retryable: false,
-			Cause:     err,
-		}
-	}
-
-	// Categorize by status code
-	switch statusCode {
-	case 529: // Anthropic-specific: overloaded
-		return &AIProviderError{
-			Category:  ErrCategoryRateLimited,
-			Message:   "Anthropic API overloaded",
-			Retryable: true,
-			Cause:     err,
-		}
-	case 429: // Rate limited
-		return &AIProviderError{
-			Category:  ErrCategoryRateLimited,
-			Message:   "rate limited",
-			Retryable: true,
-			Cause:     err,
-		}
-	case 401, 403:
-		return &AIProviderError{
-			Category:  ErrCategoryAuthError,
-			Message:   "authentication failed",
-			Retryable: false,
-			Cause:     err,
-		}
-	case 400, 422:
-		return &AIProviderError{
-			Category:  ErrCategoryInvalidRequest,
-			Message:   "invalid request",
-			Retryable: false,
-			Cause:     err,
-		}
-	}
-
-	// 5xx errors are retryable
-	if statusCode >= 500 && statusCode < 600 {
-		return &AIProviderError{
-			Category:  ErrCategoryAPIError,
-			Message:   fmt.Sprintf("server error: %v", err),
-			Retryable: true,
-			Cause:     err,
-		}
-	}
-
-	// Network errors (no status code) are generally retryable
-	if statusCode == 0 {
-		return &AIProviderError{
-			Category:  ErrCategoryAPIError,
-			Message:   fmt.Sprintf("network error: %v", err),
-			Retryable: true,
-			Cause:     err,
-		}
-	}
-
-	// Other errors
-	return &AIProviderError{
-		Category:  ErrCategoryAPIError,
-		Message:   fmt.Sprintf("API error: %v", err),
-		Retryable: false,
-		Cause:     err,
-	}
+	return providerErr
 }
 
 // ProviderInfo implements AIProviderClient.

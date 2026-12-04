@@ -558,7 +558,7 @@ func (e *AIResponsePolicyEngine) EvaluateResponse(ctx context.Context, req mcp.C
 					zap.String("rule", ruleResult.policy.Name),
 					zap.String("category", ruleResult.errCategory),
 					zap.Int64("evaluation_ms", ruleResult.evaluationMs),
-					zap.Error(ruleResult.err),
+					redactedErrorField(ruleResult.err),
 				)
 			} else {
 				e.logger.Debug(ctx, "AI response policy evaluation result",
@@ -586,7 +586,7 @@ func (e *AIResponsePolicyEngine) EvaluateResponse(ctx context.Context, req mcp.C
 					failedOpen = true
 					e.logger.Warn(ctx, "AI response policy evaluation failed, failing open",
 						zap.String("rule", ruleResult.policy.Name),
-						zap.Error(ruleResult.err),
+						redactedErrorField(ruleResult.err),
 					)
 				case "redact":
 					if finalAction == "allow" {

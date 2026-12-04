@@ -3,67 +3,19 @@ package gateway
 import (
 	"context"
 	"log/slog"
-	"regexp"
 	"slices"
-	"strings"
 
+	"github.com/maybedont/maybe-dont/internal/redact"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
 
-// urlPattern matches an http or https URL. A URL in double quotes, as Go's
-// %q prints it in *url.Error and url.Parse errors, runs to the closing quote,
-// with backslash escapes and spaces inside it; the quotes are part of the
-// match. A bare URL runs to whitespace, a quote or an angle bracket.
-var urlPattern = regexp.MustCompile(`"(?i:https?)://(?:\\.|[^"\\])*"|(?i:https?)://(?:\\.|[^\s"'<>\\])+`)
-
-// redactURLs drops the userinfo, query string and fragment, the parts that
-// can hold credentials, from every http or https URL in text, keeping scheme,
-// host and path. Errors from net/http quote the request URL with its query,
-// and the URL they quote isn't always the configured one (a redirect target,
-// an SSE endpoint announced by the server), so logs pass error text through
-// here rather than matching known URLs.
-func redactURLs(text string) string {
-	return urlPattern.ReplaceAllStringFunc(text, func(match string) string {
-		if strings.HasPrefix(match, `"`) {
-			return `"` + redactURL(match[1:len(match)-1]) + `"`
-		}
-		return redactURL(match)
-	})
-}
-
-// redactURL redacts one URL for redactURLs.
-func redactURL(rawURL string) string {
-	authorityStart := strings.Index(rawURL, "://") + len("://")
-	rest := rawURL[authorityStart:]
-	if i := strings.IndexAny(rest, "?#"); i >= 0 {
-		rest = rest[:i]
-	}
-	authority, path, _ := strings.Cut(rest, "/")
-	if i := strings.LastIndex(authority, "@"); i >= 0 {
-		authority = authority[i+1:]
-	}
-	if path != "" {
-		path = "/" + path
-	}
-	// A path segment may start with "@" (/users/@me, /@org/mcp), and
-	// url.String() leaves it unescaped. One inside a segment can be a
-	// userinfo with a raw "/" in it (https://user/name:token@host/mcp parses
-	// as host "user"), so the path is dropped rather than risk keeping the
-	// token.
-	for segment := range strings.SplitSeq(path, "/") {
-		if strings.LastIndex(segment, "@") > 0 {
-			path = ""
-			break
-		}
-	}
-	return rawURL[:authorityStart] + authority + path
-}
-
-// downstreamErrorField returns err as the "error" log field with URLs
-// redacted. Every log of a downstream connect or call error goes through here.
-func downstreamErrorField(err error) zap.Field {
-	return zap.String("error", redactURLs(err.Error()))
+// redactedErrorField returns err as the "error" log field with credentials
+// redacted. Every log of a downstream or AI provider error goes through here:
+// mcp-go puts the response body in its HTTP errors, net/http quotes the
+// request URL with its query, and either can carry a token.
+func redactedErrorField(err error) zap.Field {
+	return zap.String("error", redact.Text(err.Error()))
 }
 
 // newDownstreamSlogLogger returns the logger handed to mcp-go's http and sse
@@ -74,7 +26,8 @@ func newDownstreamSlogLogger(logger *zap.Logger, clientName string) *slog.Logger
 }
 
 // redactingZapHandler is a slog.Handler that writes to a zap logger at the
-// matching level, with URLs redacted in the message and every attribute.
+// matching level, with credentials redacted in the message and every
+// attribute.
 type redactingZapHandler struct {
 	logger *zap.Logger
 	fields []zap.Field // attributes bound with WithAttrs
@@ -86,7 +39,7 @@ func (h *redactingZapHandler) Enabled(_ context.Context, level slog.Level) bool 
 }
 
 func (h *redactingZapHandler) Handle(_ context.Context, record slog.Record) error {
-	entry := h.logger.Check(downstreamZapLevel(record.Level), redactURLs(record.Message))
+	entry := h.logger.Check(downstreamZapLevel(record.Level), redact.Text(record.Message))
 	if entry == nil {
 		return nil
 	}
@@ -131,7 +84,7 @@ func appendRedactedAttr(fields []zap.Field, prefix string, attr slog.Attr) []zap
 		}
 		return fields
 	}
-	return append(fields, zap.String(prefix+attr.Key, redactURLs(attr.Value.String())))
+	return append(fields, zap.String(prefix+attr.Key, redact.Text(attr.Value.String())))
 }
 
 // downstreamZapLevel maps an mcp-go slog level to zap, capped at Warn. mcp-go

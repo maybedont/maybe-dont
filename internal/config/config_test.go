@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/spf13/viper"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -4171,6 +4172,179 @@ native_tools:
 				return
 			}
 			require.NoError(t, err)
+		})
+	}
+}
+
+// validURLTestConfig returns a config that passes validation, for tests that
+// change one URL and check how validation treats it.
+func validURLTestConfig() *Config {
+	cfg := &Config{
+		Server: struct {
+			Type                  ServerType `mapstructure:"type"`
+			ListenAddr            string     `mapstructure:"listen_addr"`
+			TrustedProxies        []string   `mapstructure:"trusted_proxies"`
+			SessionTimeoutMinutes int        `mapstructure:"session_timeout_minutes"`
+		}{
+			Type: ServerTypeSTDIO,
+		},
+		Audit: AuditConfig{Path: "audit.log"},
+		RequestValidation: RequestValidationConfig{
+			CEL: CELRequestValidationConfig{Mode: PolicyModeAuditOnly},
+			AI:  AIRequestValidationConfig{Mode: PolicyModeAuditOnly},
+		},
+		ResponseValidation: ResponseValidationConfig{
+			CEL: CELResponseValidationConfig{Mode: PolicyModeAuditOnly},
+			AI:  AIResponseValidationConfig{Mode: PolicyModeAuditOnly},
+		},
+	}
+	return cfg
+}
+
+// TestValidateConfig_URLSchemes verifies that downstream http and sse URLs
+// and validation.ai.endpoint must be absolute http or https URLs with a host.
+// Other schemes (ws, wss, ftp), scheme-less and host-less URLs are rejected
+// with a message naming the field, and the message never echoes the URL,
+// which can hold a token.
+func TestValidateConfig_URLSchemes(t *testing.T) {
+	tests := []struct {
+		name    string
+		url     string
+		wantErr bool
+	}{
+		{"http", "http://localhost:8080/mcp", false},
+		{"https with query", "https://api.example.com/mcp?api-version=1", false},
+		{"upper-case scheme", "HTTPS://api.example.com/mcp", false},
+		{"ws", "ws://host.example/mcp?token=FAKE_SECRET", true},
+		{"wss", "wss://host.example/mcp?token=FAKE_SECRET", true},
+		{"ftp", "ftp://host.example/FAKE_SECRET", true},
+		{"scheme-less", "host.example/mcp?token=FAKE_SECRET", true},
+		{"scheme-less userinfo", "user:FAKE_SECRET@host.example/mcp", true},
+		{"no host", "https:///mcp?token=FAKE_SECRET", true},
+		{"unparseable", "https://user:FAKE_SECRET@host.example/%zz", true},
+	}
+
+	targets := []struct {
+		name      string
+		field     string
+		configure func(cfg *Config, url string)
+	}{
+		{
+			name:  "downstream http",
+			field: "downstream_mcp_servers[remote].url",
+			configure: func(cfg *Config, url string) {
+				cfg.DownstreamMCPServers = map[string]ClientConfig{"remote": {Type: "http", DownstreamURL: url}}
+			},
+		},
+		{
+			name:  "downstream sse",
+			field: "downstream_mcp_servers[remote].url",
+			configure: func(cfg *Config, url string) {
+				cfg.DownstreamMCPServers = map[string]ClientConfig{"remote": {Type: "sse", DownstreamURL: url}}
+			},
+		},
+		{
+			name:  "ai endpoint",
+			field: "validation.ai.endpoint",
+			configure: func(cfg *Config, url string) {
+				cfg.NativeTools.AuditReport.Enabled = true
+				cfg.NativeTools.AuditReport.TimeoutSeconds = 60
+				cfg.Validation.AI.Provider = "openai_compatible"
+				cfg.Validation.AI.Endpoint = url
+				cfg.Validation.AI.APIKey = "test-key"
+				cfg.Validation.AI.Model = "test-model"
+			},
+		},
+	}
+
+	for _, target := range targets {
+		for _, tt := range tests {
+			t.Run(target.name+" "+tt.name, func(t *testing.T) {
+				cfg := validURLTestConfig()
+				target.configure(cfg, tt.url)
+
+				err := ValidateConfig(cfg)
+				if !tt.wantErr {
+					if err != nil {
+						assert.NotContains(t, err.Error(), target.field)
+					}
+					return
+				}
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), target.field+": must be an http or https URL with a host")
+				assert.NotContains(t, err.Error(), "FAKE_SECRET")
+			})
+		}
+	}
+}
+
+// TestLoadConfig_EnvVarURLSchemeRejected verifies that a downstream URL and an
+// AI endpoint set through environment variables get the same scheme check as
+// ones from the YAML file.
+func TestLoadConfig_EnvVarURLSchemeRejected(t *testing.T) {
+	tests := []struct {
+		name  string
+		env   map[string]string
+		field string
+	}{
+		{
+			name: "url alias",
+			env: map[string]string{
+				"MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_REMOTE_TYPE": "http",
+				"MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_REMOTE_URL":  "wss://host.example/mcp?token=FAKE_SECRET",
+			},
+			field: "downstream_mcp_servers[remote].url",
+		},
+		{
+			name: "downstream_url field",
+			env: map[string]string{
+				"MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_REMOTE_TYPE":           "sse",
+				"MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_REMOTE_DOWNSTREAM_URL": "ftp://host.example/FAKE_SECRET",
+			},
+			field: "downstream_mcp_servers[remote].url",
+		},
+		{
+			name: "ai endpoint",
+			env: map[string]string{
+				"MAYBE_DONT_NATIVE_TOOLS_AUDIT_REPORT_ENABLED": "true",
+				"MAYBE_DONT_VALIDATION_AI_PROVIDER":            "openai_compatible",
+				"MAYBE_DONT_VALIDATION_AI_ENDPOINT":            "ws://host.example/v1?key=FAKE_SECRET",
+				"MAYBE_DONT_VALIDATION_AI_API_KEY":             "test-key",
+				"MAYBE_DONT_VALIDATION_AI_MODEL":               "test-model",
+			},
+			field: "validation.ai.endpoint",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			viper.Reset()
+			tmpDir := t.TempDir()
+			configContent := `
+downstream_mcp_servers:
+  test:
+    type: stdio
+    command: echo
+
+request_validation:
+  cel:
+    enabled: false
+  ai:
+    enabled: false
+
+native_tools:
+  audit_report:
+    enabled: false
+`
+			require.NoError(t, os.WriteFile(tmpDir+"/maybe-dont.yaml", []byte(configContent), 0o644))
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+
+			_, err := LoadConfig(tmpDir, "")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.field+": must be an http or https URL with a host")
+			assert.NotContains(t, err.Error(), "FAKE_SECRET")
 		})
 	}
 }
