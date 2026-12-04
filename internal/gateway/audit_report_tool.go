@@ -239,7 +239,7 @@ func (h *NativeToolsHandler) getEntriesForReport(ctx context.Context, timeRangeS
 			stats.ErrorCount++
 		}
 
-		// Extract tool name and client from the new structure (nil-safe for CLI audit entries)
+		// Tool and client stats only cover entries with a tool section; CLI validations have none.
 		if entry.Audit.Tool != nil {
 			toolName := entry.Audit.Tool.PrefixedName
 			if toolName != "" {
@@ -453,18 +453,32 @@ func (h *NativeToolsHandler) prepareEntrySummary(entries []AuditLogEntry, stats 
 		if deniedCount >= 5 {
 			break
 		}
-		if entry.Audit == nil || entry.Audit.Tool == nil {
+		if entry.Audit == nil {
 			continue
 		}
 		if entry.Audit.Action == string(config.PolicyActionDeny) {
-			toolName := entry.Audit.Tool.PrefixedName
-			args, _ := json.Marshal(entry.Audit.Tool.Params)
-			summary += fmt.Sprintf("  - Tool: %s, Args: %s\n", toolName, string(args))
+			subject, auditArgs := describeAuditSubject(entry.Audit)
+			args, _ := json.Marshal(auditArgs)
+			summary += fmt.Sprintf("  - %s, Args: %s\n", subject, string(args))
 			deniedCount++
 		}
 	}
 
 	return summary
+}
+
+// describeAuditSubject labels what an audit entry was about for the report samples and
+// returns the arguments recorded for it. CLI validations have no tool section, so they're
+// labeled by command. Intercept entries for shell tools carry both, and the tool wins.
+func describeAuditSubject(audit *AuditEntry) (string, any) {
+	switch {
+	case audit.Tool != nil:
+		return "Tool: " + audit.Tool.PrefixedName, audit.Tool.Params
+	case audit.CLI != nil:
+		return "CLI: " + audit.CLI.Command, audit.CLI.Arguments
+	default:
+		return "Source: " + auditEntrySource(audit), nil
+	}
 }
 
 // collectAuditOnlySamples gathers sample entries where audit-only policies would have denied the request
@@ -477,7 +491,7 @@ func (h *NativeToolsHandler) collectAuditOnlySamples(entries []AuditLogEntry) st
 		if count >= 5 {
 			break
 		}
-		if entry.Audit == nil || entry.Audit.Tool == nil {
+		if entry.Audit == nil {
 			continue
 		}
 
@@ -486,8 +500,8 @@ func (h *NativeToolsHandler) collectAuditOnlySamples(entries []AuditLogEntry) st
 			continue
 		}
 
-		toolName := entry.Audit.Tool.PrefixedName
-		args, _ := json.Marshal(entry.Audit.Tool.Params)
+		subject, auditArgs := describeAuditSubject(entry.Audit)
+		args, _ := json.Marshal(auditArgs)
 
 		// Find the deciding rule from validation results for context
 		rule := ""
@@ -507,9 +521,9 @@ func (h *NativeToolsHandler) collectAuditOnlySamples(entries []AuditLogEntry) st
 		}
 
 		if rule != "" {
-			summary += fmt.Sprintf("  - Tool: %s, Rule: %s, Args: %s\n", toolName, rule, string(args))
+			summary += fmt.Sprintf("  - %s, Rule: %s, Args: %s\n", subject, rule, string(args))
 		} else {
-			summary += fmt.Sprintf("  - Tool: %s, Args: %s\n", toolName, string(args))
+			summary += fmt.Sprintf("  - %s, Args: %s\n", subject, string(args))
 		}
 		count++
 	}
@@ -530,7 +544,7 @@ func (h *NativeToolsHandler) collectTimeoutSamples(entries []AuditLogEntry) stri
 		if count >= 5 {
 			break
 		}
-		if entry.Audit == nil || entry.Audit.Tool == nil {
+		if entry.Audit == nil {
 			continue
 		}
 
@@ -539,7 +553,7 @@ func (h *NativeToolsHandler) collectTimeoutSamples(entries []AuditLogEntry) stri
 			continue
 		}
 
-		toolName := entry.Audit.Tool.PrefixedName
+		subject, _ := describeAuditSubject(entry.Audit)
 
 		// Find error details from validation results for context
 		rule, errMsg := "", ""
@@ -555,9 +569,9 @@ func (h *NativeToolsHandler) collectTimeoutSamples(entries []AuditLogEntry) stri
 		}
 
 		if rule != "" {
-			summary += fmt.Sprintf("  - Tool: %s, Rule: %s, Error: %s\n", toolName, rule, errMsg)
+			summary += fmt.Sprintf("  - %s, Rule: %s, Error: %s\n", subject, rule, errMsg)
 		} else {
-			summary += fmt.Sprintf("  - Tool: %s\n", toolName)
+			summary += fmt.Sprintf("  - %s\n", subject)
 		}
 		count++
 	}

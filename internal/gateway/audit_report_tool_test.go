@@ -288,3 +288,41 @@ func TestParseTimeRange(t *testing.T) {
 		})
 	}
 }
+
+func TestGetEntriesForReport_IncludesEntriesWithoutTool(t *testing.T) {
+	// Tests that a report over a mixed log counts CLI entries (which have no tool
+	// section) without panicking, keeps tool/client stats to entries that have a
+	// tool, and lists CLI denials in the sample sections sent to the AI.
+	auditPath := writeDirectAuditLog(t, []auditLogFixture{
+		{id: "mcp-allow", source: "mcp", tool: fixtureGitHubTool, action: "allow"},
+		{id: "cli-allow", source: "cli", cli: &AuditCLIInfo{Command: "ls"}, action: "allow"},
+		{id: "cli-deny", source: "cli", cli: fixtureGhCLI, action: "deny"},
+		{id: "cli-audit", source: "cli", cli: &AuditCLIInfo{Command: "kubectl", Arguments: []string{"delete", "pod"}}, action: "allow", actionReason: "audit_mode"},
+		{id: "cli-failopen", source: "cli", cli: &AuditCLIInfo{Command: "aws", Arguments: []string{"s3", "rm"}}, action: "allow", actionReason: "fail_open"},
+		{id: "mcp-deny", source: "mcp", tool: fixtureGitHubTool, action: "deny", actionReason: "request_policy"},
+	})
+
+	cfg := &config.Config{}
+	cfg.NativeTools.AuditReport.Enabled = true
+	cfg.NativeTools.AuditReport.MaxEntries = 1000
+	handler := NewNativeToolsHandler(cfg, newTestLogger(t), auditPath)
+
+	entries, stats, err := handler.getEntriesForReport(context.Background(), "7d")
+	require.NoError(t, err)
+	require.Len(t, entries, 6)
+
+	assert.Equal(t, 6, stats.TotalRequests)
+	assert.Equal(t, 4, stats.SuccessCount)
+	assert.Equal(t, 2, stats.DeniedCount)
+	assert.Equal(t, 1, stats.AuditOnlyDenials)
+	assert.Equal(t, 1, stats.TimeoutFailures)
+	assert.Equal(t, map[string]int{"github__create_issue": 2}, stats.TopTools)
+	assert.Equal(t, 1, stats.UniqueTools)
+	assert.Equal(t, 1, stats.UniqueClients)
+
+	var summary string
+	require.NotPanics(t, func() { summary = handler.prepareEntrySummary(entries, stats) })
+	assert.Contains(t, summary, "CLI: gh", "CLI denial should appear in the denied samples")
+	assert.Contains(t, summary, "CLI: kubectl", "CLI audit-only denial should appear in its samples")
+	assert.Contains(t, summary, "CLI: aws", "CLI fail-open entry should appear in its samples")
+}

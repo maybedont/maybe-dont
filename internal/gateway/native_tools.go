@@ -248,8 +248,9 @@ func (h *NativeToolsHandler) getAuditLogToolDefinition() mcp.Tool {
 			Properties: map[string]interface{}{
 				"limit": map[string]interface{}{
 					"type":        "integer",
-					"description": fmt.Sprintf("Maximum number of log entries to return (default: 100, max: %d)", h.config.NativeTools.AuditLog.MaxEntries),
+					"description": fmt.Sprintf("Maximum number of log entries to return (default: 100, min: 1, max: %d)", h.config.NativeTools.AuditLog.MaxEntries),
 					"default":     100,
+					"minimum":     1,
 				},
 				"time_range": map[string]interface{}{
 					"type":        "string",
@@ -262,22 +263,36 @@ func (h *NativeToolsHandler) getAuditLogToolDefinition() mcp.Tool {
 					"properties": map[string]interface{}{
 						"status": map[string]interface{}{
 							"type":        "string",
-							"enum":        []string{"success", "denied", "error", "validation_error", "execution_error", "client_not_found", "invalid_tool_name", "response_denied", "panic"},
-							"description": "Filter by status",
+							"enum":        auditStatusNames(),
+							"description": auditStatusFilterDescription(),
+						},
+						"source": map[string]interface{}{
+							"type":        "string",
+							"enum":        auditSources,
+							"description": "Filter by the validation path that wrote the entry: mcp (MCP tool calls through the gateway), cli (CLI command validations), action (action validations), intercept (intercept endpoint evaluations)",
 						},
 						"tool_name": map[string]interface{}{
 							"type":        "string",
-							"description": "Filter by tool name (supports prefix matching)",
+							"description": "Filter by tool name (supports prefix matching). Excludes entries with no tool, such as CLI validations",
 						},
 						"client": map[string]interface{}{
 							"type":        "string",
-							"description": "Filter by downstream client name",
+							"description": "Filter by downstream client name. Excludes entries with no tool, such as CLI validations",
 						},
 					},
 				},
 			},
 		},
 	}
+}
+
+// auditStatusFilterDescription describes each status filter value for the tool schema.
+func auditStatusFilterDescription() string {
+	parts := make([]string, 0, len(auditStatuses))
+	for _, status := range auditStatuses {
+		parts = append(parts, status.name+" ("+status.description+")")
+	}
+	return "Filter by status: " + strings.Join(parts, "; ")
 }
 
 // getAuditReportToolDefinition returns the MCP tool definition for generate_audit_report

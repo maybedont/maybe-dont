@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,7 +128,10 @@ func TestGetAuditLog_FileWithOnlyWhitespace(t *testing.T) {
 	err = json.Unmarshal([]byte(textContent.Text), &response)
 	require.NoError(t, err)
 
-	// Verify empty results (whitespace lines are skipped)
+	// Verify empty results (whitespace lines are skipped). assert.Empty accepts nil,
+	// so check the raw JSON to make sure entries serialize as an array.
+	assert.Contains(t, textContent.Text, `"entries":[]`)
+	assert.NotNil(t, response.Entries, "Entries should be an empty array, not null")
 	assert.Empty(t, response.Entries, "Should return empty entries for whitespace-only file")
 	assert.Equal(t, 0, response.TotalCount, "Total count should be 0")
 }
@@ -372,6 +376,7 @@ func TestGetAuditLog_AllEntriesOlderThanTimeWindow(t *testing.T) {
 		textContent, _ := mcp.AsTextContent(result.Content[0])
 		_ = json.Unmarshal([]byte(textContent.Text), &response)
 
+		assert.Contains(t, textContent.Text, `"entries":[]`, "Entries should serialize as an empty array, not null")
 		assert.Empty(t, response.Entries, "Should return no entries when all are older than 7 days")
 		assert.Equal(t, 0, response.TotalCount)
 		assert.False(t, response.Truncated)
@@ -393,6 +398,7 @@ func TestGetAuditLog_AllEntriesOlderThanTimeWindow(t *testing.T) {
 		textContent, _ := mcp.AsTextContent(result.Content[0])
 		_ = json.Unmarshal([]byte(textContent.Text), &response)
 
+		assert.Contains(t, textContent.Text, `"entries":[]`, "Entries should serialize as an empty array, not null")
 		assert.Empty(t, response.Entries, "Should return no entries when all are older than 1 day")
 		assert.Equal(t, 0, response.TotalCount)
 	})
@@ -889,4 +895,302 @@ func TestParseAuditLine_ZapFormatWithNewSchema(t *testing.T) {
 
 	// Entry time should come from zap timestamp
 	assert.False(t, entryTime.IsZero())
+}
+
+// auditLogFixture describes a direct-format (JSONL) audit entry for reader tests.
+type auditLogFixture struct {
+	id           string
+	source       string
+	tool         *AuditToolInfo
+	cli          *AuditCLIInfo
+	action       string
+	actionReason string
+	age          time.Duration
+}
+
+// writeDirectAuditLog writes fixtures as direct-format JSONL entries, oldest first,
+// the way JSONLAuditWriter appends them.
+func writeDirectAuditLog(t *testing.T, fixtures []auditLogFixture) string {
+	t.Helper()
+	var sb strings.Builder
+	now := time.Now().UTC()
+	for i, f := range fixtures {
+		// Space entries a millisecond apart so they stay chronological.
+		created := now.Add(-f.age).Add(time.Duration(i) * time.Millisecond)
+		entry := AuditEntry{
+			Source:            f.source,
+			ValidationStarted: created.Format(time.RFC3339Nano),
+			CreatedAt:         created.Format(time.RFC3339Nano),
+			Tool:              f.tool,
+			CLI:               f.cli,
+			UpstreamRequest:   UpstreamRequestInfo{RequestID: f.id},
+			Action:            f.action,
+			ActionReason:      f.actionReason,
+		}
+		line, err := json.Marshal(entry)
+		require.NoError(t, err)
+		sb.Write(line)
+		sb.WriteByte('\n')
+	}
+	return writeRawAuditLog(t, sb.String())
+}
+
+// writeRawAuditLog writes content to a temp audit log and returns its path.
+func writeRawAuditLog(t *testing.T, content string) string {
+	t.Helper()
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	require.NoError(t, os.WriteFile(auditPath, []byte(content), 0o644))
+	return auditPath
+}
+
+// callGetAuditLog runs get_audit_log against auditPath and returns the result and its raw text.
+func callGetAuditLog(t *testing.T, auditPath string, args map[string]interface{}) (*mcp.CallToolResult, string) {
+	t.Helper()
+	cfg := &config.Config{}
+	cfg.NativeTools.AuditLog.Enabled = true
+	cfg.NativeTools.AuditLog.MaxEntries = 1000
+	handler := NewNativeToolsHandler(cfg, newTestLogger(t), auditPath)
+
+	req := mcp.CallToolRequest{}
+	req.Params.Name = ToolGetAuditLog
+	req.Params.Arguments = args
+
+	result, err := handler.handleGetAuditLog(context.Background(), req)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotEmpty(t, result.Content)
+	text, ok := mcp.AsTextContent(result.Content[0])
+	require.True(t, ok)
+	return result, text.Text
+}
+
+// requestIDs returns the upstream request IDs of the entries, in response order.
+func requestIDs(entries []AuditLogEntry) []string {
+	ids := make([]string, 0, len(entries))
+	for _, e := range entries {
+		ids = append(ids, e.Audit.UpstreamRequest.RequestID)
+	}
+	return ids
+}
+
+var (
+	fixtureGitHubTool = &AuditToolInfo{Name: "create_issue", Client: "github", PrefixedName: "github__create_issue"}
+	fixtureGhCLI      = &AuditCLIInfo{Command: "gh", Arguments: []string{"repo", "delete"}}
+)
+
+func TestGetAuditLog_EmptyResultSerializesAsEmptyArray(t *testing.T) {
+	// Tests that every way of selecting nothing returns "entries":[] rather than
+	// "entries":null, so clients can iterate the field without a nil check.
+	oldTime := float64(time.Now().Add(-30 * 24 * time.Hour).Unix())
+	tests := []struct {
+		name    string
+		content func(t *testing.T) string
+		args    map[string]interface{}
+	}{
+		{
+			name:    "whitespace only",
+			content: func(t *testing.T) string { return writeRawAuditLog(t, "\n\n   \n\t\n") },
+		},
+		{
+			name:    "malformed lines only",
+			content: func(t *testing.T) string { return writeRawAuditLog(t, "not json\n{\"broken\":\n") },
+		},
+		{
+			name: "filter matches nothing",
+			content: func(t *testing.T) string {
+				return writeDirectAuditLog(t, []auditLogFixture{{id: "a", source: "mcp", tool: fixtureGitHubTool, action: "allow"}})
+			},
+			args: map[string]interface{}{"filter": map[string]interface{}{"tool_name": "aws__"}},
+		},
+		{
+			name: "all entries outside time range",
+			content: func(t *testing.T) string {
+				return writeRawAuditLog(t, fmt.Sprintf(`{"level":"info","ts":%f,"msg":"Tool call audit","audit":{"tool":{"name":"x","client":"c","prefixed_name":"c__x"},"action":"allow"}}`+"\n", oldTime))
+			},
+		},
+		{
+			name: "CLI only with tool_name filter",
+			content: func(t *testing.T) string {
+				return writeDirectAuditLog(t, []auditLogFixture{{id: "c1", source: "cli", cli: fixtureGhCLI, action: "deny"}})
+			},
+			args: map[string]interface{}{"filter": map[string]interface{}{"tool_name": "github__"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := tt.args
+			if args == nil {
+				args = map[string]interface{}{}
+			}
+			result, text := callGetAuditLog(t, tt.content(t), args)
+			require.False(t, result.IsError, text)
+			assert.Contains(t, text, `"entries":[]`)
+			assert.Contains(t, text, `"total_count":0`)
+		})
+	}
+}
+
+func TestGetAuditLog_ReturnsEntriesWithoutTool(t *testing.T) {
+	// Tests that CLI entries (which have no tool section) are returned, that the
+	// source filter selects by validation path, and that tool_name/client filters
+	// exclude entries that have no tool.
+	cliOnly := []auditLogFixture{
+		{id: "cli-1", source: "cli", cli: fixtureGhCLI, action: "allow"},
+		{id: "cli-2", source: "cli", cli: fixtureGhCLI, action: "deny"},
+	}
+	mixed := []auditLogFixture{
+		{id: "mcp-1", source: "mcp", tool: fixtureGitHubTool, action: "allow"},
+		{id: "cli-1", source: "cli", cli: fixtureGhCLI, action: "deny"},
+		{id: "act-1", source: "action", tool: &AuditToolInfo{Name: "file_write", PrefixedName: "file_write"}, action: "allow"},
+		{id: "mcp-2", source: "mcp", tool: fixtureGitHubTool, action: "deny"},
+	}
+	tests := []struct {
+		name     string
+		fixtures []auditLogFixture
+		filter   map[string]interface{}
+		wantIDs  []string
+	}{
+		{name: "CLI-only log", fixtures: cliOnly, wantIDs: []string{"cli-2", "cli-1"}},
+		{name: "mixed log no filter", fixtures: mixed, wantIDs: []string{"mcp-2", "act-1", "cli-1", "mcp-1"}},
+		{name: "source cli", fixtures: mixed, filter: map[string]interface{}{"source": "cli"}, wantIDs: []string{"cli-1"}},
+		{name: "source mcp", fixtures: mixed, filter: map[string]interface{}{"source": "mcp"}, wantIDs: []string{"mcp-2", "mcp-1"}},
+		{name: "source action", fixtures: mixed, filter: map[string]interface{}{"source": "action"}, wantIDs: []string{"act-1"}},
+		{name: "tool_name excludes CLI", fixtures: mixed, filter: map[string]interface{}{"tool_name": "github__"}, wantIDs: []string{"mcp-2", "mcp-1"}},
+		{name: "client excludes CLI", fixtures: mixed, filter: map[string]interface{}{"client": "github"}, wantIDs: []string{"mcp-2", "mcp-1"}},
+		{name: "source cli with denied status", fixtures: mixed, filter: map[string]interface{}{"source": "cli", "status": "denied"}, wantIDs: []string{"cli-1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := map[string]interface{}{}
+			if tt.filter != nil {
+				args["filter"] = tt.filter
+			}
+			result, text := callGetAuditLog(t, writeDirectAuditLog(t, tt.fixtures), args)
+			require.False(t, result.IsError, text)
+
+			var response AuditLogResponse
+			require.NoError(t, json.Unmarshal([]byte(text), &response))
+			assert.Equal(t, tt.wantIDs, requestIDs(response.Entries))
+			assert.Equal(t, len(tt.wantIDs), response.TotalCount)
+		})
+	}
+}
+
+func TestGetAuditLog_RejectsInvalidArguments(t *testing.T) {
+	// Tests that a limit below 1 and status values the tool doesn't advertise
+	// return a tool error instead of silently returning nothing.
+	auditPath := writeDirectAuditLog(t, []auditLogFixture{{id: "a", source: "mcp", tool: fixtureGitHubTool, action: "allow"}})
+	tests := []struct {
+		name    string
+		args    map[string]interface{}
+		wantMsg string
+	}{
+		{name: "limit zero", args: map[string]interface{}{"limit": float64(0)}, wantMsg: "limit"},
+		{name: "limit negative", args: map[string]interface{}{"limit": float64(-1)}, wantMsg: "limit"},
+		{name: "status no longer advertised", args: map[string]interface{}{"filter": map[string]interface{}{"status": "error"}}, wantMsg: "status"},
+		{name: "status unknown", args: map[string]interface{}{"filter": map[string]interface{}{"status": "bogus"}}, wantMsg: "status"},
+		{name: "source unknown", args: map[string]interface{}{"filter": map[string]interface{}{"source": "bogus"}}, wantMsg: "source"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, text := callGetAuditLog(t, auditPath, tt.args)
+			assert.True(t, result.IsError, "expected a tool error, got: %s", text)
+			assert.Contains(t, text, tt.wantMsg)
+		})
+	}
+}
+
+func TestGetAuditLog_StatusFilterMatchesWrittenEntries(t *testing.T) {
+	// Tests that each advertised status value matches the entries the gateway
+	// actually writes, using one entry per real action/action_reason combination,
+	// and that every value in the tool schema's status enum is covered here.
+	fixtures := []auditLogFixture{
+		{id: "mcp-allow", source: "mcp", tool: fixtureGitHubTool, action: "allow"},
+		{id: "mcp-allow-audit", source: "mcp", tool: fixtureGitHubTool, action: "allow", actionReason: "audit_mode"},
+		{id: "mcp-allow-failopen", source: "mcp", tool: fixtureGitHubTool, action: "allow", actionReason: "fail_open"},
+		{id: "mcp-deny-request", source: "mcp", tool: fixtureGitHubTool, action: "deny", actionReason: "request_policy"},
+		{id: "mcp-deny-response", source: "mcp", tool: fixtureGitHubTool, action: "deny", actionReason: "response_policy"},
+		{id: "cli-allow", source: "cli", cli: fixtureGhCLI, action: "allow"},
+		{id: "cli-deny", source: "cli", cli: fixtureGhCLI, action: "deny"},
+		{id: "action-deny", source: "action", tool: &AuditToolInfo{Name: "t", PrefixedName: "t"}, action: "deny"},
+		{id: "intercept-deny-response", source: "intercept", tool: fixtureGitHubTool, action: "deny", actionReason: "response_policy"},
+		{id: "intercept-redact", source: "intercept", tool: fixtureGitHubTool, action: "redact"},
+		{id: "intercept-async", source: "intercept", tool: fixtureGitHubTool, action: "allow", actionReason: "async_completion"},
+	}
+	auditPath := writeDirectAuditLog(t, fixtures)
+
+	tests := map[string][]string{
+		"success":         {"intercept-async", "cli-allow", "mcp-allow-failopen", "mcp-allow-audit", "mcp-allow"},
+		"denied":          {"intercept-deny-response", "action-deny", "cli-deny", "mcp-deny-response", "mcp-deny-request"},
+		"response_denied": {"intercept-deny-response", "mcp-deny-response"},
+		"redacted":        {"intercept-redact"},
+	}
+
+	// Every advertised status value must have a case above.
+	handler := NewNativeToolsHandler(&config.Config{}, newTestLogger(t), auditPath)
+	filterProps := handler.getAuditLogToolDefinition().InputSchema.Properties["filter"].(map[string]interface{})["properties"].(map[string]interface{})
+	advertised := filterProps["status"].(map[string]interface{})["enum"].([]string)
+	for _, status := range advertised {
+		assert.Contains(t, tests, status, "advertised status %q has no test case", status)
+	}
+	assert.Len(t, tests, len(advertised), "test cases and advertised statuses should match one to one")
+
+	for status, wantIDs := range tests {
+		t.Run(status, func(t *testing.T) {
+			result, text := callGetAuditLog(t, auditPath, map[string]interface{}{
+				"filter": map[string]interface{}{"status": status},
+			})
+			require.False(t, result.IsError, text)
+
+			var response AuditLogResponse
+			require.NoError(t, json.Unmarshal([]byte(text), &response))
+			assert.Equal(t, wantIDs, requestIDs(response.Entries))
+		})
+	}
+}
+
+func TestParseAuditLine_DirectFormatWithoutTool(t *testing.T) {
+	// Tests that direct-format entries are recognized by their source rather than
+	// by a tool section, so CLI entries and future entry kinds parse, while an
+	// entry with neither a source nor a tool name is still rejected.
+	tests := []struct {
+		name    string
+		line    string
+		wantErr bool
+	}{
+		{
+			name: "CLI entry",
+			line: `{"source":"cli","validation_started":"2024-01-15T12:00:00Z","created_at":"2024-01-15T12:00:01Z","cli":{"command":"gh","arguments":["repo","delete"]},"upstream_request":{},"action":"deny"}`,
+		},
+		{
+			name: "future entry kind without tool",
+			line: `{"source":"prompt","validation_started":"2024-01-15T12:00:00Z","created_at":"2024-01-15T12:00:01Z","upstream_request":{},"action":"allow"}`,
+		},
+		{
+			name: "MCP entry without source",
+			line: `{"validation_started":"2024-01-15T12:00:00Z","created_at":"2024-01-15T12:00:01Z","tool":{"name":"t","client":"c","prefixed_name":"c__t"},"upstream_request":{},"action":"allow"}`,
+		},
+		{
+			name:    "no source and no tool",
+			line:    `{"validation_started":"2024-01-15T12:00:00Z","created_at":"2024-01-15T12:00:01Z","upstream_request":{},"action":"allow"}`,
+			wantErr: true,
+		},
+		{
+			name:    "source without validation_started",
+			line:    `{"source":"cli","action":"allow"}`,
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entry, entryTime, err := parseAuditLine([]byte(tt.line))
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, entry.Audit)
+			assert.False(t, entryTime.IsZero(), "entry time should come from created_at")
+		})
+	}
 }
