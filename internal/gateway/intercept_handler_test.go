@@ -1652,7 +1652,7 @@ func TestInterceptHandler_BuildAuditCLIInfo_SanitizesArguments(t *testing.T) {
 			name:                  "sanitized when IncludeArgumentValues is false",
 			includeArgumentValues: false,
 			command:               "gh auth login --token secret123",
-			wantArgs:              []string{"auth", "[value]", "--token", "[value]"},
+			wantArgs:              []string{"auth", "login", "--token", "[value]"},
 		},
 		{
 			name:                  "full args when IncludeArgumentValues is true",

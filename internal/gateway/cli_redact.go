@@ -32,9 +32,7 @@ const minLongDigitWordLen = 16
 // ("vault login <token>", "mysqladmin password <pw>"). Once one is kept, no
 // further words are kept as subcommands.
 var credentialVerbs = map[string]bool{
-	"auth":      true,
 	"authtoken": true,
-	"key":       true,
 	"login":     true,
 	"passwd":    true,
 	"password":  true,

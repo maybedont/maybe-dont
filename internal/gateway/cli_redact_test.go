@@ -97,14 +97,14 @@ var cliMaskingCases = []struct {
 		shell:       "gh auth login --token=ghp_FAKE",
 		argv:        []string{"gh", "auth", "login", "--token=ghp_FAKE"},
 		wantCommand: "gh",
-		wantArgs:    []string{"auth", "[value]", "--token=[value]"},
+		wantArgs:    []string{"auth", "login", "--token=[value]"},
 	},
 	{
 		name:        "long flag with separate value",
 		shell:       "gh auth login --token ghp_FAKE",
 		argv:        []string{"gh", "auth", "login", "--token", "ghp_FAKE"},
 		wantCommand: "gh",
-		wantArgs:    []string{"auth", "[value]", "--token", "[value]"},
+		wantArgs:    []string{"auth", "login", "--token", "[value]"},
 	},
 	{
 		name:        "short flags with separate values",
@@ -213,7 +213,7 @@ var cliMaskingCases = []struct {
 		shell:       "gh auth login --with-token ghp_FAKE",
 		argv:        []string{"gh auth login --with-token ghp_FAKE"},
 		wantCommand: "gh",
-		wantArgs:    []string{"auth", "[value]", "--with-token", "[value]"},
+		wantArgs:    []string{"auth", "login", "--with-token", "[value]"},
 	},
 	{
 		name:        "compound command line sent as the command",
