@@ -291,7 +291,7 @@ var auditStatuses = []auditStatus{
 	},
 	{
 		name:        "error",
-		description: "policy allowed the tool call but it did not complete (downstream_error is set: validation, session_expired, connect or call)",
+		description: "policy allowed the tool call but it did not complete (downstream_error is set: validation, session_expired, not_connected, connect or call)",
 		matches:     func(e *AuditEntry) bool { return e.DownstreamError != "" },
 	},
 }

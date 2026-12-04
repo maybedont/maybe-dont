@@ -507,6 +507,19 @@ func (cm *ClientManager) checkSessionClientCapabilities(ctx context.Context, cli
 	return nil
 }
 
+// DownstreamNotConnectedError means a session has no connection to a
+// downstream and the gateway did not try to make one: the server is not
+// configured, or it is a pass-through server the session has not connected.
+// Its message is safe to return to the agent and says what to do.
+type DownstreamNotConnectedError struct {
+	message string
+}
+
+// Error implements the error interface
+func (e *DownstreamNotConnectedError) Error() string {
+	return e.message
+}
+
 // GetSessionClient retrieves a downstream client for a specific session
 func (cm *ClientManager) GetSessionClient(sessionID, clientName string) (*SessionClientInfo, error) {
 	// First check if the session exists at all
@@ -519,7 +532,9 @@ func (cm *ClientManager) GetSessionClient(sessionID, clientName string) (*Sessio
 
 	clientInfo, ok := cm.sessionManager.GetSessionClient(sessionID, clientName)
 	if !ok {
-		return nil, fmt.Errorf("client '%s' not connected for this session. Call 'maybedont__discover_tools' with client filter '%s' to connect", clientName, clientName)
+		return nil, &DownstreamNotConnectedError{
+			message: fmt.Sprintf("client '%s' not connected for this session. Call 'maybedont__discover_tools' with client filter '%s' to connect", clientName, clientName),
+		}
 	}
 	return clientInfo, nil
 }
