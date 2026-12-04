@@ -411,8 +411,13 @@ type AuditConfig struct {
 
 	// IncludeArgumentValues controls whether full argument values are included in audit entries.
 	// When true (default), full argument values are included for forensic analysis.
-	// When false, only argument flags/names are included (CLI) or param keys (MCP tools)
-	// to protect sensitive data like tokens and passwords.
+	// When false, MCP tool calls record only param keys, and CLI commands keep only the
+	// command, up to 3 leading lowercase subcommand words (e.g. "gh pr merge") and flag
+	// names. Every other word becomes "[value]" ("--token=[value]", "-p[value]"), leading
+	// NAME=value env assignments become "[env]", and a compound shell command (pipes,
+	// lists, substitutions, heredocs, export) records only its first command word. A
+	// command word that can't be trusted (unparseable quoting) is recorded as "[command]".
+	// AI rule reasons in the audit log can quote the command and are not masked.
 	IncludeArgumentValues *bool `mapstructure:"include_argument_values"`
 }
 

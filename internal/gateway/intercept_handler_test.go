@@ -1662,7 +1662,7 @@ func TestInterceptHandler_BuildAuditCLIInfo_SanitizesArguments(t *testing.T) {
 			name:                  "flag=value sanitized",
 			includeArgumentValues: false,
 			command:               "curl --header=Authorization:Bearer-xyz http://example.com",
-			wantArgs:              []string{"--header", "http://example.com"},
+			wantArgs:              []string{"--header=[value]", "[value]"},
 		},
 	}
 
