@@ -716,6 +716,27 @@ func (h *InterceptHandler) writeRequestAuditEntry(
 	}
 }
 
+// responseRecommendedAction returns what full enforcement would have done with
+// a response, as the MCP path records it, so the audit report can tell an
+// audit_only redact from an audit_only deny. A response chain leaves the
+// recommendation empty when nothing matched, which is an allow; a fail-open
+// leaves it unknown.
+func responseRecommendedAction(results *ResponseValidationResults) string {
+	switch {
+	case !results.Allowed:
+		return string(config.PolicyActionDeny)
+	case results.FailedOpen:
+		return ""
+	case results.RedactedContent != nil:
+		// An audit_only deny outranks the redact that was applied.
+		return string(moreRestrictiveAction(config.PolicyActionRedact, results.RecommendedAction))
+	case results.RecommendedAction == "":
+		return string(config.PolicyActionAllow)
+	default:
+		return string(results.RecommendedAction)
+	}
+}
+
 // writeResponseAuditEntry creates and writes an audit entry for response phase evaluations.
 func (h *InterceptHandler) writeResponseAuditEntry(
 	r *http.Request,
@@ -740,6 +761,10 @@ func (h *InterceptHandler) writeResponseAuditEntry(
 		Action:            action,
 		ActionReason:      actionReason,
 		DurationMs:        now.Sub(start).Milliseconds(),
+	}
+
+	if results != nil {
+		entry.RecommendedAction = responseRecommendedAction(results)
 	}
 
 	// Attach response validation details

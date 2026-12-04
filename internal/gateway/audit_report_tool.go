@@ -267,17 +267,24 @@ func (h *NativeToolsHandler) getEntriesForReport(ctx context.Context, timeRangeS
 				}
 			}
 
-			// Track audit_mode and fail_open using the top-level action_reason field
-			// This counts requests (not individual rules) that were affected
-			switch ActionReason(entry.Audit.ActionReason) {
-			case ActionReasonAuditMode:
-				// audit_mode covers audit_only redacts as well as denies.
-				if entry.Audit.RecommendedAction == string(config.PolicyActionRedact) {
-					stats.AuditOnlyRedacts++
-				} else {
-					stats.AuditOnlyDenials++
-				}
-			case ActionReasonFailOpen:
+			// Count requests (not individual rules) that audit_only rules or a
+			// fail-open affected, each in at most one audit-only bucket.
+			//
+			// A deny recommendation the gateway didn't enforce is an audit-only
+			// denial whatever the action_reason: an enforced response redact sets
+			// response_policy over an audit_only request deny. CLI and intercept
+			// request rows record audit_mode without a recommendation, so those
+			// are denials too.
+			auditMode := ActionReason(entry.Audit.ActionReason) == ActionReasonAuditMode
+			recommended := entry.Audit.RecommendedAction
+			switch {
+			case auditMode && recommended == string(config.PolicyActionRedact):
+				stats.AuditOnlyRedacts++
+			case entry.Audit.Action != string(config.PolicyActionDeny) &&
+				(recommended == string(config.PolicyActionDeny) || auditMode):
+				stats.AuditOnlyDenials++
+			}
+			if ActionReason(entry.Audit.ActionReason) == ActionReasonFailOpen {
 				stats.TimeoutFailures++
 			}
 		}

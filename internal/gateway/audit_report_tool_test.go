@@ -475,6 +475,22 @@ func TestGetEntriesForReport_CountsOutcomesOnce(t *testing.T) {
 			wantAuditRedact: 1,
 			wantSummaryLine: "Audit-Only Redactions (would be redacted if enabled): 1",
 		},
+		{
+			// An audit_only request deny whose response an enforced rule redacted is
+			// logged with the redact's reason, but it's still an audit-only denial.
+			// An enforced deny is never one, even with a deny recommendation.
+			name: "audit_only deny under an enforced redact",
+			fixtures: []auditLogFixture{
+				{id: "mcp-deny-redact", source: "mcp", tool: fixtureGitHubTool, action: "redact", actionReason: "response_policy", recommendedAction: "deny"},
+				{id: "mcp-enforced-deny", source: "mcp", tool: fixtureGitHubTool, action: "deny", actionReason: "request_policy", recommendedAction: "deny"},
+				{id: "mcp-audit-deny", source: "mcp", tool: fixtureGitHubTool, action: "allow", actionReason: "audit_mode", recommendedAction: "deny"},
+			},
+			wantDenied:      1,
+			wantRedacted:    1,
+			wantSuccess:     1,
+			wantAuditOnly:   2,
+			wantSummaryLine: "Success: 1, Denied: 1, Redacted: 1, Errors: 0",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
