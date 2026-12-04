@@ -4,14 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/maybedont/maybe-dont/internal/config"
+	"github.com/maybedont/maybe-dont/internal/redact"
 )
 
 // openAIProvider implements AIProviderClient using the OpenAI REST API.
@@ -24,6 +23,7 @@ type openAIProvider struct {
 	headers     map[string]string
 	queryParams map[string]string
 	httpClient  *http.Client
+	secrets     redact.Secrets // configured credentials removed from error text
 	info        AIProviderInfo
 }
 
@@ -48,6 +48,7 @@ func newOpenAIProvider(cfg *config.Config) AIProviderClient {
 		headers:     aiCfg.Headers,
 		queryParams: aiCfg.QueryParams,
 		httpClient:  &http.Client{},
+		secrets:     newProviderSecrets(cfg),
 		info: AIProviderInfo{
 			Provider:     ProviderOpenAI,
 			Model:        aiCfg.Model,
@@ -84,7 +85,7 @@ func (p *openAIProvider) doGenerate(ctx context.Context, req AIRequest) (AICompl
 			Category:  ErrCategoryInvalidRequest,
 			Message:   "failed to create HTTP request",
 			Retryable: false,
-			Cause:     err,
+			Cause:     p.secrets.Error(err),
 		}
 	}
 
@@ -109,7 +110,7 @@ func (p *openAIProvider) doGenerate(ctx context.Context, req AIRequest) (AICompl
 	// Execute request
 	resp, err := p.httpClient.Do(httpReq)
 	if err != nil {
-		return AICompletionResult{}, 0, p.normalizeError(err, 0)
+		return AICompletionResult{}, 0, newProviderRequestError("OpenAI", err, p.secrets)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -120,7 +121,7 @@ func (p *openAIProvider) doGenerate(ctx context.Context, req AIRequest) (AICompl
 			Category:  ErrCategoryAPIError,
 			Message:   "failed to read response body",
 			Retryable: false,
-			Cause:     err,
+			Cause:     p.secrets.Error(err),
 		}
 	}
 
@@ -130,7 +131,7 @@ func (p *openAIProvider) doGenerate(ctx context.Context, req AIRequest) (AICompl
 	// Check for error response
 	if resp.StatusCode != http.StatusOK {
 		result := AICompletionResult{RateLimitInfo: rateLimitInfo}
-		return result, resp.StatusCode, p.normalizeError(fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody)), resp.StatusCode)
+		return result, resp.StatusCode, newProviderStatusError(resp.StatusCode, respBody, p.secrets)
 	}
 
 	// Parse response body
@@ -292,80 +293,6 @@ func parseOpenAIResetTime(v string) time.Time {
 		return time.Time{}
 	}
 	return time.Now().Add(d)
-}
-
-// normalizeError converts HTTP errors to AIProviderError with appropriate categories.
-func (p *openAIProvider) normalizeError(err error, statusCode int) *AIProviderError {
-	// Check for context errors first
-	if errors.Is(err, context.DeadlineExceeded) {
-		return &AIProviderError{
-			Category:  ErrCategoryTimeout,
-			Message:   "request to OpenAI timed out",
-			Retryable: false,
-			Cause:     err,
-		}
-	}
-	if errors.Is(err, context.Canceled) {
-		return &AIProviderError{
-			Category:  ErrCategoryCanceled,
-			Message:   "request was canceled",
-			Retryable: false,
-			Cause:     err,
-		}
-	}
-
-	// Categorize by status code
-	switch statusCode {
-	case http.StatusTooManyRequests:
-		return &AIProviderError{
-			Category:  ErrCategoryRateLimited,
-			Message:   "rate limited",
-			Retryable: true,
-			Cause:     err,
-		}
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return &AIProviderError{
-			Category:  ErrCategoryAuthError,
-			Message:   "authentication failed",
-			Retryable: false,
-			Cause:     err,
-		}
-	case http.StatusBadRequest, http.StatusUnprocessableEntity:
-		return &AIProviderError{
-			Category:  ErrCategoryInvalidRequest,
-			Message:   "invalid request",
-			Retryable: false,
-			Cause:     err,
-		}
-	}
-
-	// 5xx errors are retryable
-	if statusCode >= 500 && statusCode < 600 {
-		return &AIProviderError{
-			Category:  ErrCategoryAPIError,
-			Message:   fmt.Sprintf("server error: %v", err),
-			Retryable: true,
-			Cause:     err,
-		}
-	}
-
-	// Network errors (no status code) are generally retryable
-	if statusCode == 0 {
-		return &AIProviderError{
-			Category:  ErrCategoryAPIError,
-			Message:   fmt.Sprintf("network error: %v", err),
-			Retryable: true,
-			Cause:     err,
-		}
-	}
-
-	// Other errors
-	return &AIProviderError{
-		Category:  ErrCategoryAPIError,
-		Message:   fmt.Sprintf("API error: %v", err),
-		Retryable: false,
-		Cause:     err,
-	}
 }
 
 // ProviderInfo implements AIProviderClient.

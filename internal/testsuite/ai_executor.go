@@ -12,6 +12,7 @@ import (
 
 	"github.com/maybedont/maybe-dont/internal/config"
 	"github.com/maybedont/maybe-dont/internal/gateway"
+	"github.com/maybedont/maybe-dont/internal/redact"
 )
 
 // AITestRunner handles AI policy test execution for a specific model.
@@ -876,9 +877,11 @@ func classifyError(err error, timeoutMs int) *TestError {
 			te.Details = "increase execution.timeout_ms in suite config if this persists"
 			return te
 		}
-		// Skip raw cause for canceled errors — not actionable.
-		if providerErr.Cause != nil && providerErr.Category != gateway.ErrCategoryCanceled {
-			te.Details = providerErr.Cause.Error()
+		// Skip the cause for canceled errors — not actionable. Details can
+		// hold the provider's response, which can echo a credential, and
+		// test reports get shared.
+		if providerErr.Category != gateway.ErrCategoryCanceled {
+			te.Details = redact.Text(providerErr.Detail())
 		}
 		return te
 	}
@@ -900,6 +903,6 @@ func classifyError(err error, timeoutMs int) *TestError {
 
 	return &TestError{
 		Type:    "unknown",
-		Message: err.Error(),
+		Message: redact.Text(err.Error()),
 	}
 }

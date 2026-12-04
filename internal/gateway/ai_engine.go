@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"github.com/invopop/jsonschema"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/maybedont/maybe-dont/internal/config"
+	"github.com/maybedont/maybe-dont/internal/redact"
 	"go.uber.org/zap"
 )
 
@@ -619,7 +621,7 @@ func (e *AIPolicyEngine) EvaluateToolCall(ctx context.Context, req mcp.CallToolR
 					failedOpen = true
 					e.logger.Warn(ctx, "AI policy evaluation failed, failing open",
 						zap.String("rule", result.rule),
-						zap.Error(result.err),
+						redactedErrorField(result.err),
 					)
 				}
 			}
@@ -633,7 +635,7 @@ func (e *AIPolicyEngine) EvaluateToolCall(ctx context.Context, req mcp.CallToolR
 					zap.String("rule", result.rule),
 					zap.String("category", result.errCategory),
 					zap.Int64("evaluation_ms", result.evaluationMs),
-					zap.Error(result.err),
+					redactedErrorField(result.err),
 				)
 			} else {
 				e.logger.Debug(ctx, "AI policy evaluation result",
@@ -1143,7 +1145,7 @@ func (e *AIPolicyEngine) EvaluateCLICommand(ctx context.Context, req *CLIValidat
 					failedOpen = true
 					e.logger.Warn(ctx, "AI CLI policy evaluation failed, failing open",
 						zap.String("rule", result.rule),
-						zap.Error(result.err),
+						redactedErrorField(result.err),
 					)
 				}
 			}
@@ -1154,7 +1156,7 @@ func (e *AIPolicyEngine) EvaluateCLICommand(ctx context.Context, req *CLIValidat
 					zap.String("rule", result.rule),
 					zap.String("category", result.errCategory),
 					zap.Int64("evaluation_ms", result.evaluationMs),
-					zap.Error(result.err),
+					redactedErrorField(result.err),
 				)
 			} else {
 				e.logger.Debug(ctx, "AI CLI policy evaluation result",
@@ -1252,15 +1254,18 @@ func classifyContextError(ctx context.Context, defaultCategory string) string {
 // classifyProviderError extracts the error category from an AIProviderError.
 // If the error is not an AIProviderError, returns "api_error" as a fallback.
 func classifyProviderError(err error) string {
-	if providerErr, ok := err.(*AIProviderError); ok {
+	var providerErr *AIProviderError
+	if errors.As(err, &providerErr) {
 		return providerErr.Category
 	}
 	return "api_error"
 }
 
-// formatAuditError formats an error for the audit log as "category: message".
-// The message is truncated to 100 characters to keep audit logs concise.
-// For timeout and canceled errors, provides human-friendly messages.
+// formatAuditError formats an error for the audit log as "category: message",
+// with credentials redacted and the message truncated to 100 characters to
+// keep audit logs concise. An AIProviderError's text already starts with its
+// category, which isn't repeated. For timeout and canceled errors, provides
+// human-friendly messages.
 func formatAuditError(category string, err error) string {
 	if err == nil {
 		return category
@@ -1275,7 +1280,9 @@ func formatAuditError(category string, err error) string {
 		return "canceled: rule evaluation was canceled"
 	}
 
-	msg := err.Error()
+	// Redact before truncating, so a cut can't leave part of a credential
+	// that no longer matches a pattern.
+	msg := strings.TrimPrefix(redact.Text(err.Error()), category+": ")
 
 	// Truncate long messages for audit log (keep concise)
 	const maxLen = 100

@@ -1586,6 +1586,33 @@ func ValidateConfigWithContext(cfg *Config, configFileFound bool) error {
 	return validateConfigWithOptions(cfg, configFileFound, nil)
 }
 
+// httpURLError returns why rawURL can't be used as a downstream or AI
+// provider URL, or "" if it can. Both are reached with net/http, so the URL
+// must be an absolute http or https URL with a host. Anything else fails at
+// connect time with an error that quotes the URL, credentials included. The
+// message never includes rawURL, which can hold a token; the scheme is safe
+// to show.
+func httpURLError(rawURL string) string {
+	const want = "must be an http or https URL with a host"
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return want + " (it could not be parsed)"
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		if u.Opaque != "" || u.Scheme == "" {
+			// A scheme-less "user:token@host" parses with the user as the
+			// scheme, so the scheme is only shown when it is followed by //.
+			return want + " (it has no scheme)"
+		}
+		return fmt.Sprintf("%s (got scheme %q)", want, u.Scheme)
+	}
+	if u.Host == "" {
+		return want + " (it has no host)"
+	}
+	return ""
+}
+
 // configError creates an error message with optional env var hint.
 // path is the YAML config path (e.g., "downstream_mcp_servers[github].url")
 // message is the error description
@@ -1680,8 +1707,11 @@ func validateConfigWithOptions(cfg *Config, configFileFound bool, loadErrors []s
 				errors = append(errors, configError(fmt.Sprintf("downstream_mcp_servers[%s].command", name), "required when type is stdio"))
 			}
 		case "sse", "http":
+			urlPath := fmt.Sprintf("downstream_mcp_servers[%s].url", name)
 			if client.DownstreamURL == "" {
-				errors = append(errors, configError(fmt.Sprintf("downstream_mcp_servers[%s].url", name), fmt.Sprintf("required when type is %s", client.Type)))
+				errors = append(errors, configError(urlPath, fmt.Sprintf("required when type is %s", client.Type)))
+			} else if msg := httpURLError(client.DownstreamURL); msg != "" {
+				errors = append(errors, configError(urlPath, msg))
 			}
 		default:
 			errors = append(errors, configError(fmt.Sprintf("downstream_mcp_servers[%s].type", name), fmt.Sprintf("invalid value: %s", client.Type)))
@@ -1788,9 +1818,8 @@ func validateConfigWithOptions(cfg *Config, configFileFound bool, loadErrors []s
 
 		// Validate endpoint URL format if provided
 		if cfg.Validation.AI.Endpoint != "" {
-			if _, err := url.Parse(cfg.Validation.AI.Endpoint); err != nil {
-				errors = append(errors, configError("validation.ai.endpoint",
-					fmt.Sprintf("invalid URL: %v", err)))
+			if msg := httpURLError(cfg.Validation.AI.Endpoint); msg != "" {
+				errors = append(errors, configError("validation.ai.endpoint", msg))
 			}
 		}
 

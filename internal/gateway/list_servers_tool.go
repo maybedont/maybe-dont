@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/maybedont/maybe-dont/internal/redact"
 	"go.uber.org/zap"
 )
 
@@ -146,7 +147,7 @@ func (h *NativeToolsHandler) handleListDownstreamServers(ctx context.Context, re
 		// Set URL or command based on type
 		switch cfg.Type {
 		case "http", "sse":
-			info.URL = redactedDownstreamURL(configuredDownstreamURL(cfg))
+			info.URL = redact.URL(configuredDownstreamURL(cfg))
 		case "stdio":
 			// Args are left out: ${VAR} is expanded in them at load time, so
 			// they can hold secrets such as --api-key values.
