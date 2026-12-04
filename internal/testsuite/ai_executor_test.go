@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -368,6 +370,48 @@ func TestClassifyError(t *testing.T) {
 			if tt.detailsAbsent != "" {
 				assert.NotContains(t, result.Details, tt.detailsAbsent)
 			}
+		})
+	}
+}
+
+// TestClassifyErrorRedactsSecrets verifies that a TestError built from an AI
+// provider failure doesn't carry a credential in its message or details,
+// whether it comes from a real provider's error body, a raw provider cause
+// or an unwrapped error.
+func TestClassifyErrorRedactsSecrets(t *testing.T) {
+	const fakeSecret = "FAKE_SECRET"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"Incorrect API key provided: sk-` + fakeSecret + `"}`))
+	}))
+	defer server.Close()
+
+	cfg := &config.Config{}
+	cfg.Validation.AI.Provider = gateway.ProviderOpenAICompatible
+	cfg.Validation.AI.Endpoint = server.URL
+	cfg.Validation.AI.APIKey = "sk-" + fakeSecret
+	cfg.Validation.AI.Model = "test-model"
+	_, providerErr := gateway.NewAIProviderClient(cfg).Generate(context.Background(), gateway.AIRequest{UserPrompt: "test"})
+	require.Error(t, providerErr)
+
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"provider error body", providerErr},
+		{"raw cause", &gateway.AIProviderError{
+			Category: gateway.ErrCategoryAPIError,
+			Message:  "network error",
+			Cause:    fmt.Errorf(`Post "https://h/v1?api-key=%s": connection refused`, fakeSecret),
+		}},
+		{"unwrapped error", fmt.Errorf("proxy said: Authorization: Bearer %s", fakeSecret)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := classifyError(tt.err, 30000)
+			assert.NotContains(t, result.Message, fakeSecret)
+			assert.NotContains(t, result.Details, fakeSecret)
 		})
 	}
 }

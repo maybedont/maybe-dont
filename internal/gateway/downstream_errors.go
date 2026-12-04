@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/maybedont/maybe-dont/internal/config"
@@ -38,7 +37,7 @@ func errDownstreamConnectFailed(clientName string) error {
 
 // safeDownstreamConnectError maps a downstream connect error to an error that
 // can be returned to an MCP caller. It never includes text from err: callers
-// must log err themselves, with downstreamErrorField. Recognized failures get
+// must log err themselves, with redactedErrorField. Recognized failures get
 // a fixed message that says what to check; everything else gets
 // errDownstreamConnectFailed.
 func safeDownstreamConnectError(clientName string, cfg config.ClientConfig, err error) error {
@@ -96,7 +95,7 @@ func (g *Gateway) downstreamCallError(ctx context.Context, sessionID, clientName
 		zap.String("session_id", sessionID),
 		zap.String("client", clientName),
 		zap.String("method", method),
-		downstreamErrorField(err))
+		redactedErrorField(err))
 
 	if errors.Is(err, transport.ErrAuthorizationRequired) {
 		return fmt.Errorf("call to downstream server '%s' failed: %s", clientName, authorizationRequiredHint(cfg))
@@ -111,23 +110,4 @@ func configuredDownstreamURL(cfg config.ClientConfig) string {
 		return cfg.DownstreamURL
 	}
 	return cfg.URL
-}
-
-// redactedDownstreamURL returns rawURL without userinfo, query string or
-// fragment, the parts operators put credentials in, so it can be shown to an
-// agent or logged. It returns "" unless rawURL parses as an absolute http or
-// https URL with a host: anything else (a scheme-less "user:token@host/mcp"
-// parses as scheme "user" with the token in the opaque part) could still
-// hold a credential.
-func redactedDownstreamURL(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.Host == "" {
-		return ""
-	}
-	u.User = nil
-	u.RawQuery = ""
-	u.ForceQuery = false
-	u.Fragment = ""
-	u.RawFragment = ""
-	return u.String()
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/maybedont/maybe-dont/internal/config"
+	"github.com/maybedont/maybe-dont/internal/redact"
 	"go.uber.org/zap"
 )
 
@@ -137,8 +138,9 @@ func (h *NativeToolsHandler) handleGenerateAuditReport(ctx context.Context, req 
 	// Generate the AI report
 	report, err := h.generateAIReport(ctx, entries, stats, params)
 	if err != nil {
-		h.logger.Error(ctx, "Failed to generate AI report", zap.Error(err))
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to generate report: %v", err)), nil
+		h.logger.Error(ctx, "Failed to generate AI report", redactedErrorField(err))
+		// The error can carry the provider's response, which goes back to the agent
+		return mcp.NewToolResultError("Failed to generate report: " + redact.Text(err.Error())), nil
 	}
 
 	// Format output based on requested format
@@ -353,7 +355,7 @@ func (h *NativeToolsHandler) generateAIReport(ctx context.Context, entries []Aud
 			h.logger.Debug(ctx, "Audit report AI API call timed out",
 				zap.Duration("duration", apiDuration),
 				zap.Duration("timeout", timeout),
-				zap.Error(err),
+				redactedErrorField(err),
 			)
 			return nil, fmt.Errorf("AI API call timed out after %v (consider increasing native_tools.audit_report.timeout_seconds or reducing time_range): %w", timeout, err)
 		}
@@ -365,12 +367,12 @@ func (h *NativeToolsHandler) generateAIReport(ctx context.Context, entries []Aud
 				zap.Duration("duration", apiDuration),
 				zap.String("category", aiErr.Category),
 				zap.Bool("retryable", aiErr.Retryable),
-				zap.Error(err),
+				redactedErrorField(err),
 			)
 		} else {
 			h.logger.Debug(ctx, "Audit report AI API call failed",
 				zap.Duration("duration", apiDuration),
-				zap.Error(err),
+				redactedErrorField(err),
 			)
 		}
 		return nil, fmt.Errorf("AI API call failed: %w", err)
