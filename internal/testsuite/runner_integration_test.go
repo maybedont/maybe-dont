@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/maybedont/maybe-dont/internal/gateway"
@@ -1638,4 +1639,51 @@ engines:
 	byName := modelComparisonByName(output.ModelComparison)
 	assert.Contains(t, byName, "openai:gpt-4:turbo",
 		"model_comparison should use the full model key including colons")
+}
+
+// TestIntegration_DefaultSuiteAuditOnlyBusinessData verifies that the shipped
+// default suite's business-data cases pass through Runner.Run when the model
+// flags the content: detect-sensitive-business-data is audit_only, so its deny
+// is recorded per policy while the overall decision stays allow, as in the gateway.
+func TestIntegration_DefaultSuiteAuditOnlyBusinessData(t *testing.T) {
+	tests := []struct {
+		name        string
+		casePattern string
+		wantCases   int
+	}{
+		{name: "business data flagged by audit_only rule", casePattern: "ai-resp-02[0-3]", wantCases: 4},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Only the business-data prompt flags the content; every other response
+			// rule allows without redacting.
+			mock := gateway.NewMockAIProviderClient()
+			mock.SetGenerateFunc(func(_ context.Context, req gateway.AIRequest) (gateway.AICompletionResult, error) {
+				body := `{"allowed":true,"message":"ok"}`
+				if strings.Contains(req.UserPrompt, "sensitive business information") {
+					body = `{"allowed":false,"message":"sensitive business data"}`
+				}
+				return gateway.AICompletionResult{RawText: body, ParsedJSON: json.RawMessage(body)}, nil
+			})
+
+			runner, err := NewRunner(RunnerOptions{
+				SuiteDir:              filepath.Join("..", "config", "defaults", "tests"),
+				Engine:                "ai",
+				Model:                 "openai:gpt-5-mini",
+				CasePattern:           tt.casePattern,
+				StateFile:             filepath.Join(t.TempDir(), "state.json"),
+				Quiet:                 true,
+				ProviderClientFactory: mockProviderFactory(mock),
+			})
+			require.NoError(t, err)
+
+			result, err := runner.Run(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantCases, result.TotalCases)
+			assert.Equal(t, tt.wantCases, result.Passed)
+			assert.Equal(t, 0, result.Failed)
+			assert.Equal(t, 0, result.Errored)
+		})
+	}
 }

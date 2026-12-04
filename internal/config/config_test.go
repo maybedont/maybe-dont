@@ -3676,7 +3676,123 @@ func TestPolicyMode_InvalidPerRuleModeRejected(t *testing.T) {
 			err := ValidateConfig(cfg)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "bad-rule")
-			require.Contains(t, err.Error(), "invalid policy mode")
+			require.Contains(t, err.Error(), `invalid policy mode "block" (must be "audit_only" or "enforce")`)
+		})
+	}
+}
+
+// TestPolicyMode_Validate verifies which mode values a rule may carry. Empty is
+// valid because defaults apply later; anything other than the exact strings
+// "audit_only" and "enforce" is rejected with the same message the gateway and
+// the policy test runner report.
+func TestPolicyMode_Validate(t *testing.T) {
+	tests := []struct {
+		name    string
+		mode    PolicyMode
+		wantErr string
+	}{
+		{"empty uses default", "", ""},
+		{"audit_only", PolicyModeAuditOnly, ""},
+		{"enforce", PolicyModeEnforce, ""},
+		{"hyphen typo", "audit-only", `invalid policy mode "audit-only" (must be "audit_only" or "enforce")`},
+		{"wrong case", "AUDIT_ONLY", `invalid policy mode "AUDIT_ONLY" (must be "audit_only" or "enforce")`},
+		{"surrounding whitespace", " enforce", `invalid policy mode " enforce" (must be "audit_only" or "enforce")`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.mode.Validate()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tt.wantErr)
+		})
+	}
+}
+
+// TestPolicyMode_InvalidPerRuleModeInRulesFile verifies that LoadConfig rejects
+// a mode typo in any of the four rules files, naming the file and the rule, with
+// the same core message the policy test runner gives for the same file.
+func TestPolicyMode_InvalidPerRuleModeInRulesFile(t *testing.T) {
+	const wantCore = `invalid policy mode "audit-only" (must be "audit_only" or "enforce")`
+	tests := []struct {
+		name      string
+		phase     string // request_validation or response_validation
+		engine    string // cel or ai
+		rulesFile string
+		rules     string
+	}{
+		{"CEL request rule", "request_validation", "cel", "cel_request_rules.yaml", `rules:
+  - name: typo-rule
+    mcp_expression: tool.name == "x"
+    action: deny
+    mode: audit-only
+`},
+		{"AI request rule", "request_validation", "ai", "ai_request_rules.yaml", `rules:
+  - name: typo-rule
+    prompt: "Is this dangerous?"
+    action: deny
+    mode: audit-only
+`},
+		{"CEL response rule", "response_validation", "cel", "cel_response_rules.yaml", `rules:
+  - name: typo-rule
+    expression: response.isError
+    action: deny
+    mode: audit-only
+`},
+		{"AI response rule", "response_validation", "ai", "ai_response_rules.yaml", `rules:
+  - name: typo-rule
+    prompt: "Does this leak secrets?"
+    action: deny
+    mode: audit-only
+`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			viper.Reset()
+			configDir := t.TempDir()
+			rulesPath := filepath.Join(configDir, tt.rulesFile)
+			require.NoError(t, os.WriteFile(rulesPath, []byte(tt.rules), 0o644))
+			// Enable only the phase under test, pointing it at the rules file.
+			section := func(phase, engine string) string {
+				if phase == tt.phase && engine == tt.engine {
+					return "enabled: true\n    rules_file: " + tt.rulesFile
+				}
+				return "enabled: false"
+			}
+			writeConfigFile(t, configDir, fmt.Sprintf(`
+downstream_mcp_servers:
+  test:
+    type: stdio
+    command: echo
+
+validation:
+  ai:
+    api_key: "fake-test-key"
+
+request_validation:
+  cel:
+    %s
+  ai:
+    %s
+
+response_validation:
+  cel:
+    %s
+  ai:
+    %s
+
+native_tools:
+  audit_report:
+    enabled: false
+`, section("request_validation", "cel"), section("request_validation", "ai"),
+				section("response_validation", "cel"), section("response_validation", "ai")))
+
+			_, err := LoadConfig(configDir, "")
+			require.Error(t, err)
+			require.Contains(t, err.Error(), wantCore)
+			require.Contains(t, err.Error(), rulesPath)
+			require.Contains(t, err.Error(), "rules[0] (typo-rule)")
 		})
 	}
 }

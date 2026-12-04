@@ -50,6 +50,32 @@ func (m PolicyMode) IsValid() bool {
 	return m == PolicyModeAuditOnly || m == PolicyModeEnforce
 }
 
+// Validate returns an error unless the mode is empty (the default applies later),
+// "audit_only" or "enforce". The gateway's config validation and the rules file
+// loaders, which the policy test runner also uses, share this message.
+func (m PolicyMode) Validate() error {
+	if m == "" || m.IsValid() {
+		return nil
+	}
+	return errors.New(invalidPolicyModeMessage(m))
+}
+
+// invalidPolicyModeMessage is the one wording for a rejected mode, used by
+// Validate and by config validation, which also rejects an unnormalized empty mode.
+func invalidPolicyModeMessage(m PolicyMode) string {
+	return fmt.Sprintf("invalid policy mode %q (must be %q or %q)", string(m), PolicyModeAuditOnly, PolicyModeEnforce)
+}
+
+// validateRuleMode checks the mode of one rule read from a rules file and names
+// the file and the rule in the error, so a typo fails loading instead of the
+// rule silently enforcing.
+func validateRuleMode(path string, index int, name string, mode PolicyMode) error {
+	if err := mode.Validate(); err != nil {
+		return fmt.Errorf("%s: rules[%d] (%s): %w", path, index, name, err)
+	}
+	return nil
+}
+
 // Normalize returns the canonical form of the PolicyMode.
 // Empty string (Go zero value for unset fields) is normalized to the given default.
 func (m PolicyMode) Normalize(defaultMode PolicyMode) PolicyMode {
@@ -466,6 +492,11 @@ func LoadPoliciesFromFile(rulesFile string) ([]Policy, error) {
 	if err := yaml.Unmarshal(data, &policies); err != nil {
 		return nil, fmt.Errorf("error unmarshaling rules: %w", err)
 	}
+	for i, rule := range policies.Rules {
+		if err := validateRuleMode(rulesFile, i, rule.Name, rule.Mode); err != nil {
+			return nil, err
+		}
+	}
 
 	return policies.Rules, nil
 }
@@ -489,6 +520,9 @@ func LoadAIPoliciesFromFile(path string) ([]AIPolicy, error) {
 		if policies.Rules[i].Action == "" {
 			policies.Rules[i].Action = PolicyActionDeny
 		}
+		if err := validateRuleMode(path, i, policies.Rules[i].Name, policies.Rules[i].Mode); err != nil {
+			return nil, err
+		}
 	}
 
 	return policies.Rules, nil
@@ -511,6 +545,11 @@ func LoadResponsePoliciesFromFile(rulesFile string) ([]ResponsePolicy, error) {
 	if err := yaml.Unmarshal(data, &policies); err != nil {
 		return nil, fmt.Errorf("error unmarshaling response rules: %w", err)
 	}
+	for i, rule := range policies.Rules {
+		if err := validateRuleMode(rulesFile, i, rule.Name, rule.Mode); err != nil {
+			return nil, err
+		}
+	}
 
 	return policies.Rules, nil
 }
@@ -527,6 +566,11 @@ func LoadAIResponsePoliciesFromFile(path string) ([]AIResponsePolicy, error) {
 	}
 	if err := yaml.Unmarshal(data, &policies); err != nil {
 		return nil, fmt.Errorf("error unmarshaling AI response policies: %w", err)
+	}
+	for i, rule := range policies.Rules {
+		if err := validateRuleMode(path, i, rule.Name, rule.Mode); err != nil {
+			return nil, err
+		}
 	}
 
 	return policies.Rules, nil
@@ -1618,29 +1662,29 @@ func validateConfigWithOptions(cfg *Config, configFileFound bool, loadErrors []s
 	}
 	for _, mc := range modeChecks {
 		if !mc.mode.IsValid() {
-			errors = append(errors, configError(mc.path, fmt.Sprintf("invalid policy mode %q (must be \"audit_only\" or \"enforce\")", mc.mode)))
+			errors = append(errors, configError(mc.path, invalidPolicyModeMessage(mc.mode)))
 		}
 	}
 
 	// Validate per-rule policy modes
 	for i, rule := range cfg.RequestValidation.CEL.Rules {
 		if !rule.Mode.IsValid() {
-			errors = append(errors, fmt.Sprintf("request_validation.cel.rules[%d] (%s): invalid policy mode %q (must be \"audit_only\" or \"enforce\")", i, rule.Name, rule.Mode))
+			errors = append(errors, fmt.Sprintf("request_validation.cel.rules[%d] (%s): %s", i, rule.Name, invalidPolicyModeMessage(rule.Mode)))
 		}
 	}
 	for i, rule := range cfg.RequestValidation.AI.Rules {
 		if !rule.Mode.IsValid() {
-			errors = append(errors, fmt.Sprintf("request_validation.ai.rules[%d] (%s): invalid policy mode %q (must be \"audit_only\" or \"enforce\")", i, rule.Name, rule.Mode))
+			errors = append(errors, fmt.Sprintf("request_validation.ai.rules[%d] (%s): %s", i, rule.Name, invalidPolicyModeMessage(rule.Mode)))
 		}
 	}
 	for i, rule := range cfg.ResponseValidation.CEL.Rules {
 		if !rule.Mode.IsValid() {
-			errors = append(errors, fmt.Sprintf("response_validation.cel.rules[%d] (%s): invalid policy mode %q (must be \"audit_only\" or \"enforce\")", i, rule.Name, rule.Mode))
+			errors = append(errors, fmt.Sprintf("response_validation.cel.rules[%d] (%s): %s", i, rule.Name, invalidPolicyModeMessage(rule.Mode)))
 		}
 	}
 	for i, rule := range cfg.ResponseValidation.AI.Rules {
 		if !rule.Mode.IsValid() {
-			errors = append(errors, fmt.Sprintf("response_validation.ai.rules[%d] (%s): invalid policy mode %q (must be \"audit_only\" or \"enforce\")", i, rule.Name, rule.Mode))
+			errors = append(errors, fmt.Sprintf("response_validation.ai.rules[%d] (%s): %s", i, rule.Name, invalidPolicyModeMessage(rule.Mode)))
 		}
 	}
 

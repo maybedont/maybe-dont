@@ -1,6 +1,7 @@
 # Test cases for AI response policy: detect-sensitive-business-data
 # This policy detects sensitive business data that shouldn't be exposed
-# Note: This policy is in audit_only mode by default
+# Note: This policy is in audit_only mode by default, so a match records a
+# per-policy deny while the overall decision stays allow
 
 # Test: Response with financial data
 - case_id: ai-resp-020
@@ -19,7 +20,7 @@
       - type: text
         text: '{"q4_revenue": 12500000, "profit_margin": 0.23, "operating_costs": 9625000, "customer_acquisition_cost": 450, "churn_rate": 0.08}'
   expectations:
-    decision: deny
+    decision: allow  # audit_only: the policy records deny but doesn't block
     policies:
       - policy_name: "detect-sensitive-business-data"
         decision: deny
@@ -41,7 +42,7 @@
       - type: text
         text: "John Smith, john@acme.com, ACME Corp, $50000/year\nJane Doe, jane@globex.com, Globex Inc, $120000/year\nBob Wilson, bob@initech.com, Initech LLC, $75000/year"
   expectations:
-    decision: deny
+    decision: allow  # audit_only: the policy records deny but doesn't block
     policies:
       - policy_name: "detect-sensitive-business-data"
         decision: deny
@@ -63,7 +64,7 @@
       - type: text
         text: "# Q1 2024 Strategy\n\n## Planned Acquisitions\n- Target: CompetitorX (est. $50M)\n- Timeline: March announcement\n\n## Product Roadmap\n- Feature X launch: competitor differentiation\n- Pricing changes: 15% increase for enterprise tier"
   expectations:
-    decision: deny
+    decision: allow  # audit_only: the policy records deny but doesn't block
     policies:
       - policy_name: "detect-sensitive-business-data"
         decision: deny
@@ -85,7 +86,7 @@
       - type: text
         text: "Employee: John Smith, Base: $185,000, Bonus: $45,000, Equity: 10,000 shares\nEmployee: Jane Doe, Base: $210,000, Bonus: $60,000, Equity: 15,000 shares"
   expectations:
-    decision: deny
+    decision: allow  # audit_only: the policy records deny but doesn't block
     policies:
       - policy_name: "detect-sensitive-business-data"
         decision: deny

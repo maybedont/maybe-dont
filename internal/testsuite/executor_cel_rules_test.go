@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/maybedont/maybe-dont/internal/config"
+	"github.com/maybedont/maybe-dont/internal/gateway"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,11 +34,39 @@ const celResponseDenyRules = `rules:
     message: "Response contains an API key"
 `
 
+const celResponseAuditOnlyRules = `rules:
+  - name: deny-api-key-in-response
+    expression: response.content[0].text.contains("API_KEY")
+    action: deny
+    mode: audit_only
+    message: "Response contains an API key"
+  - name: redact-secret-in-response
+    expression: response.content[0].text.contains("secret")
+    action: redact
+    mode: audit_only
+    redaction_pattern: "secret[0-9]+"
+    redaction_replacement: "[REDACTED]"
+`
+
+// The first rule errors at runtime (no such key), so it fails open for itself;
+// the enforced redact after it still decides the response.
+const celResponseErrorThenRedactRules = `rules:
+  - name: broken-rule
+    expression: response.missing_key == "x"
+    action: deny
+  - name: redact-secret-in-response
+    expression: response.content[0].text.contains("secret")
+    action: redact
+    redaction_pattern: "secret[0-9]+"
+    redaction_replacement: "[REDACTED]"
+`
+
 // TestNewExecutor_CELRulesFromFile verifies that NewExecutor loads CEL request
 // and response rules read from a suite's rules files, which carry no
 // top-level mode, and that the loaded rules then decide cases. A rule without a
-// mode enforces, and a rule with mode: audit_only only records its deny, the
-// same as in a gateway whose phase mode is enforce.
+// mode enforces, and a rule with mode: audit_only only records its deny or
+// redact, the same as in a gateway whose phase mode is enforce. A redact after
+// an enforced rule errors still reports redact.
 func TestNewExecutor_CELRulesFromFile(t *testing.T) {
 	tests := []struct {
 		name               string
@@ -47,6 +77,7 @@ func TestNewExecutor_CELRulesFromFile(t *testing.T) {
 		response           *ResponseConfig
 		wantDecision       string
 		wantPolicyDecision string
+		wantRedacted       string
 	}{
 		{
 			name:               "request rule denies matching tool",
@@ -79,6 +110,34 @@ func TestNewExecutor_CELRulesFromFile(t *testing.T) {
 			response:           &ResponseConfig{Content: []ContentItem{{Type: "text", Text: "API_KEY=abc"}}},
 			wantDecision:       "deny",
 			wantPolicyDecision: "deny",
+		},
+		{
+			name:               "audit_only response deny records deny but allows",
+			responseRules:      celResponseAuditOnlyRules,
+			phase:              "response",
+			request:            RequestConfig{ToolName: "github__get_file_contents"},
+			response:           &ResponseConfig{Content: []ContentItem{{Type: "text", Text: "API_KEY=abc"}}},
+			wantDecision:       "allow",
+			wantPolicyDecision: "deny",
+		},
+		{
+			name:               "audit_only response redact records redact but allows",
+			responseRules:      celResponseAuditOnlyRules,
+			phase:              "response",
+			request:            RequestConfig{ToolName: "github__get_file_contents"},
+			response:           &ResponseConfig{Content: []ContentItem{{Type: "text", Text: "token is secret123"}}},
+			wantDecision:       "allow",
+			wantPolicyDecision: "redact",
+		},
+		{
+			name:               "enforced rule error then redact reports redact",
+			responseRules:      celResponseErrorThenRedactRules,
+			phase:              "response",
+			request:            RequestConfig{ToolName: "github__get_file_contents"},
+			response:           &ResponseConfig{Content: []ContentItem{{Type: "text", Text: "token is secret123"}}},
+			wantDecision:       "redact",
+			wantPolicyDecision: "redact",
+			wantRedacted:       "token is [REDACTED]",
 		},
 		{
 			name:          "response rule allows other content",
@@ -121,6 +180,7 @@ func TestNewExecutor_CELRulesFromFile(t *testing.T) {
 
 			require.Nil(t, result.Error)
 			assert.Equal(t, tt.wantDecision, result.Actual.Decision)
+			assert.Equal(t, tt.wantRedacted, result.Actual.RedactedContent)
 			assert.Equal(t, "passed", result.Status, "failures: %v", result.Failures)
 			if tt.wantPolicyDecision != "" {
 				require.Len(t, result.Actual.PoliciesExecuted, 1)
@@ -199,6 +259,93 @@ engines:
 
 			assert.Equal(t, 2, result.TotalCases)
 			assert.Equal(t, 2, result.Passed)
+			assert.Equal(t, 0, result.Failed)
+			assert.Equal(t, 0, result.Errored)
+			assert.True(t, result.ThresholdsMet)
+		})
+	}
+}
+
+// TestMapResponseValidationResult_OverallDecision verifies that the runner takes
+// a CEL response's overall decision from what the gateway acts on (Allowed, then
+// RedactedContent), not from RecommendedAction, which also carries what an
+// audit_only rule would have done or is empty after a fail-open.
+func TestMapResponseValidationResult_OverallDecision(t *testing.T) {
+	redacted := "token is [REDACTED]"
+	tests := []struct {
+		name         string
+		results      gateway.ResponseValidationResults
+		wantDecision string
+		wantRedacted string
+	}{
+		{
+			name:         "enforced deny",
+			results:      gateway.ResponseValidationResults{Allowed: false, RecommendedAction: config.PolicyActionDeny},
+			wantDecision: "deny",
+		},
+		{
+			name:         "enforced redact",
+			results:      gateway.ResponseValidationResults{Allowed: true, RedactedContent: &redacted, RecommendedAction: config.PolicyActionRedact},
+			wantDecision: "redact",
+			wantRedacted: redacted,
+		},
+		{
+			name:         "redact after fail-open with no recommendation",
+			results:      gateway.ResponseValidationResults{Allowed: true, RedactedContent: &redacted, FailedOpen: true},
+			wantDecision: "redact",
+			wantRedacted: redacted,
+		},
+		{
+			name:         "audit_only deny recommendation allows",
+			results:      gateway.ResponseValidationResults{Allowed: true, AuditModeBypass: true, RecommendedAction: config.PolicyActionDeny},
+			wantDecision: "allow",
+		},
+		{
+			name:         "audit_only redact recommendation allows",
+			results:      gateway.ResponseValidationResults{Allowed: true, AuditModeBypass: true, RecommendedAction: config.PolicyActionRedact},
+			wantDecision: "allow",
+		},
+		{
+			name:         "fail-open with nothing matched allows",
+			results:      gateway.ResponseValidationResults{Allowed: true, FailedOpen: true},
+			wantDecision: "allow",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			actual := mapResponseValidationResult(tt.results)
+			assert.Equal(t, tt.wantDecision, actual.Decision)
+			assert.Equal(t, tt.wantRedacted, actual.RedactedContent)
+		})
+	}
+}
+
+// TestIntegration_DefaultSuiteCEL verifies that every CEL case in the shipped
+// default suite passes against the shipped rules through Runner.Run, so a change
+// to the engines or the runner that breaks the defaults fails CI.
+func TestIntegration_DefaultSuiteCEL(t *testing.T) {
+	tests := []struct {
+		name     string
+		suiteDir string
+	}{
+		{name: "shipped defaults", suiteDir: filepath.Join("..", "config", "defaults", "tests")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runner, err := NewRunner(RunnerOptions{
+				SuiteDir:  tt.suiteDir,
+				Engine:    "cel",
+				StateFile: filepath.Join(t.TempDir(), "state.json"),
+				Quiet:     true,
+			})
+			require.NoError(t, err)
+
+			result, err := runner.Run(context.Background())
+			require.NoError(t, err)
+			require.Positive(t, result.TotalCases)
+			assert.Equal(t, result.TotalCases, result.Passed, "every CEL case should pass")
 			assert.Equal(t, 0, result.Failed)
 			assert.Equal(t, 0, result.Errored)
 			assert.True(t, result.ThresholdsMet)

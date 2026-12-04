@@ -502,13 +502,17 @@ func mapResponseValidationResult(vr gateway.ResponseValidationResults) ActualRes
 		Confidence: 1.0,
 	}
 
-	// Determine decision from RecommendedAction or Allowed
-	if vr.RecommendedAction != "" {
-		actual.Decision = string(vr.RecommendedAction)
-	} else if vr.Allowed {
-		actual.Decision = "allow"
-	} else {
+	// Decide the way the gateway acts on a response (see the intercept handler):
+	// deny when not allowed, redact when content was redacted, else allow.
+	// RecommendedAction is not used: it also reports what an audit_only rule
+	// would have done, and is empty after a fail-open.
+	switch {
+	case !vr.Allowed:
 		actual.Decision = "deny"
+	case vr.RedactedContent != nil:
+		actual.Decision = "redact"
+	default:
+		actual.Decision = "allow"
 	}
 
 	// Capture redacted content if available
