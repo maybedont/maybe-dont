@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -156,6 +157,70 @@ func TestWriteDefaultsIfMissing_NonWritableDirectory(t *testing.T) {
 	created, err := WriteDefaultsIfMissing(tmpDir)
 	require.NoError(t, err, "Should not fail when directory is not writable - bootstrap is best-effort")
 	require.Empty(t, created, "Should not have created any files")
+}
+
+// TestWriteDefaultsIfMissing_ConfigDirAccess verifies that a config directory,
+// or a parent of it, that can't be searched fails bootstrap with an error naming
+// the config file path, since the gateway can't tell whether a config file is
+// there. A config directory that doesn't exist is not an error: bootstrap is
+// skipped and nothing is written, as before. An empty, accessible directory is
+// covered by TestWriteDefaultsIfMissing_CreatesFilesOnFirstRun.
+func TestWriteDefaultsIfMissing_ConfigDirAccess(t *testing.T) {
+	tests := []struct {
+		name            string
+		lock            string // "dir" or "parent" to chmod 000; empty locks nothing
+		missingDir      bool   // point at a config dir that was never created
+		wantErrContains []string
+	}{
+		{
+			name:            "unreadable config dir",
+			lock:            "dir",
+			wantErrContains: []string{"maybe-dont.yaml", "permission denied"},
+		},
+		{
+			name:            "unreadable parent dir",
+			lock:            "parent",
+			wantErrContains: []string{"maybe-dont.yaml", "permission denied"},
+		},
+		{
+			name:       "missing config dir",
+			missingDir: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.lock != "" && (runtime.GOOS == "windows" || os.Geteuid() == 0) {
+				t.Skip("chmod 000 does not block access on Windows or as root")
+			}
+			parent := t.TempDir()
+			configDir := filepath.Join(parent, "config")
+			if !tc.missingDir {
+				require.NoError(t, os.Mkdir(configDir, 0o755))
+			}
+			if tc.lock != "" {
+				lockedDir := configDir
+				if tc.lock == "parent" {
+					lockedDir = parent
+				}
+				require.NoError(t, os.Chmod(lockedDir, 0o000))
+				// Restore permissions so t.TempDir cleanup can remove the contents.
+				t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o755) })
+			}
+
+			created, err := WriteDefaultsIfMissing(configDir)
+			require.Empty(t, created)
+			if len(tc.wantErrContains) == 0 {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			require.Contains(t, err.Error(), filepath.Join(configDir, "maybe-dont.yaml"))
+			for _, want := range tc.wantErrContains {
+				require.Contains(t, err.Error(), want)
+			}
+		})
+	}
 }
 
 func TestDumpDefaults_SkipsExistingByDefault(t *testing.T) {
