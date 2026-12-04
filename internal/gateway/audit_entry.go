@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"time"
+
+	"github.com/maybedont/maybe-dont/internal/config"
 )
 
 // AuditAIProvider contains AI provider metadata for audit logging.
@@ -53,13 +55,40 @@ type AuditEntry struct {
 
 	// Actions
 	RecommendedAction string `json:"recommended_action,omitempty"` // Omitted when fail-open prevents complete evaluation
-	Action            string `json:"action"`
-	ActionReason      string `json:"action_reason,omitempty"` // request_policy, response_policy, audit_mode, fail_open
+	Action            string `json:"action"`                       // allow, deny or redact
+	ActionReason      string `json:"action_reason,omitempty"`      // request_policy, response_policy, audit_mode, fail_open
+
+	// DownstreamError is set when the gateway allowed a tool call but could not
+	// complete it. It holds a DownstreamErrorClass, never the error text, which
+	// can carry downstream URLs, credentials or addresses.
+	DownstreamError DownstreamErrorClass `json:"downstream_error,omitempty"`
 
 	// Timing
 	DurationMs     int64 `json:"duration_ms"`      // Total wall-clock time from validation_started to created_at
 	TotalBlockedMs int64 `json:"total_blocked_ms"` // Time caller was blocked (validation + tool call)
 }
+
+// DownstreamErrorClass says why an allowed tool call did not complete.
+type DownstreamErrorClass string
+
+const (
+	// DownstreamErrorValidation means request validation itself failed, so the
+	// call was never sent downstream.
+	DownstreamErrorValidation DownstreamErrorClass = "validation"
+	// DownstreamErrorSessionExpired means the caller's gateway session was
+	// missing or gone before the downstream could be reached.
+	DownstreamErrorSessionExpired DownstreamErrorClass = "session_expired"
+	// DownstreamErrorNotConnected means the gateway did not try to connect:
+	// the downstream is not configured, or a pass-through downstream has not
+	// been connected for this session yet.
+	DownstreamErrorNotConnected DownstreamErrorClass = "not_connected"
+	// DownstreamErrorConnect means the downstream server could not be
+	// connected for the caller's session.
+	DownstreamErrorConnect DownstreamErrorClass = "connect"
+	// DownstreamErrorCall means the downstream was called and the call failed,
+	// in transport or with a JSON-RPC error.
+	DownstreamErrorCall DownstreamErrorClass = "call"
+)
 
 // AuditToolInfo contains tool identification and execution details.
 // Populated for MCP tool calls, nil for CLI validations.
@@ -240,6 +269,11 @@ func (ac *AuditContext) SetActions(recommended, actual string, reason ActionReas
 	ac.entry.ActionReason = string(reason)
 }
 
+// SetDownstreamError records why an allowed tool call did not complete.
+func (ac *AuditContext) SetDownstreamError(class DownstreamErrorClass) {
+	ac.entry.DownstreamError = class
+}
+
 // SetTotalBlockedMs sets the cumulative time blocked (validation + tool call)
 func (ac *AuditContext) SetTotalBlockedMs(totalBlockedMs int64) {
 	ac.entry.TotalBlockedMs = totalBlockedMs
@@ -277,11 +311,14 @@ func (ac *AuditContext) Finalize() *AuditEntry {
 // It waits for both request and response AI completions if they are registered,
 // then calculates the final duration and returns the completed entry.
 func (ac *AuditContext) FinalizeAsync() *AuditEntry {
+	lateAuditOnlyDeny := false
+
 	// Wait for async request AI results
 	if ac.requestAICompletion != nil {
 		completion := <-ac.requestAICompletion
 		if completion.AIDetails != nil {
 			ac.SetRequestValidationAI(completion.AIDetails)
+			lateAuditOnlyDeny = lateAuditOnlyDeny || hasAuditOnlyDeny(completion.AIDetails)
 		}
 	}
 
@@ -290,11 +327,34 @@ func (ac *AuditContext) FinalizeAsync() *AuditEntry {
 		completion := <-ac.responseAICompletion
 		if completion.AIDetails != nil {
 			ac.SetResponseValidationAI(completion.AIDetails)
+			lateAuditOnlyDeny = lateAuditOnlyDeny || hasAuditOnlyDeny(completion.AIDetails)
 		}
+	}
+
+	// audit_only AI rules that finish after the response is sent never set
+	// AuditModeBypass, so the actions were set as a plain allow. This entry
+	// isn't written until they finish, so record the deny they would have
+	// made. Any other outcome (deny, redact, fail_open, audit_mode, or no
+	// recommendation after a validation error) is kept.
+	plainAllow := ac.entry.Action == string(config.PolicyActionAllow) && ac.entry.ActionReason == "" &&
+		ac.entry.RecommendedAction == string(config.PolicyActionAllow)
+	if lateAuditOnlyDeny && plainAllow {
+		ac.entry.RecommendedAction = string(config.PolicyActionDeny)
+		ac.entry.ActionReason = string(ActionReasonAuditMode)
 	}
 
 	// Finalize with the updated results
 	return ac.Finalize()
+}
+
+// hasAuditOnlyDeny reports whether an audit_only AI rule returned deny.
+func hasAuditOnlyDeny(details *AuditAIResult) bool {
+	for _, r := range details.Results {
+		if r.Mode == string(config.PolicyModeAuditOnly) && r.Result == string(config.PolicyActionDeny) {
+			return true
+		}
+	}
+	return false
 }
 
 // Entry returns the current audit entry (for inspection)

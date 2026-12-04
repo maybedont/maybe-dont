@@ -126,7 +126,10 @@ func (c *ResponseValidationChain) Handle(ctx context.Context, req mcp.CallToolRe
 			c.logger.Error(ctx, "Response validation handler error",
 				zap.Error(err),
 			)
-			// Continue processing other handlers
+			// This handler's rules were not applied, so a response that is
+			// otherwise allowed went through on a fail-open. Keep processing
+			// the other handlers.
+			finalResults.FailedOpen = true
 			continue
 		}
 
@@ -156,6 +159,10 @@ func (c *ResponseValidationChain) Handle(ctx context.Context, req mcp.CallToolRe
 			finalResults.RedactedContent = results.RedactedContent
 		}
 
+		// Keep the most restrictive recommendation any handler made: a deny,
+		// a redact, or what an audit_only rule would have done.
+		finalResults.RecommendedAction = moreRestrictiveAction(finalResults.RecommendedAction, results.RecommendedAction)
+
 		// Propagate rules and AI details from handlers
 		if results.RulesDetails != nil {
 			finalResults.RulesDetails = results.RulesDetails
@@ -174,9 +181,6 @@ func (c *ResponseValidationChain) Handle(ctx context.Context, req mcp.CallToolRe
 		}
 		if results.AuditModeBypass {
 			finalResults.AuditModeBypass = true
-			if results.RecommendedAction != "" {
-				finalResults.RecommendedAction = results.RecommendedAction
-			}
 		}
 	}
 
@@ -198,4 +202,24 @@ func (c *ResponseValidationChain) Handle(ctx context.Context, req mcp.CallToolRe
 	}
 
 	return finalResults, nil
+}
+
+// moreRestrictiveAction returns whichever of a and b blocks more of the
+// response: deny, then redact. An allow or empty recommendation never replaces
+// a, so the chain only reports a recommendation some handler made.
+func moreRestrictiveAction(a, b config.PolicyAction) config.PolicyAction {
+	rank := func(action config.PolicyAction) int {
+		switch action {
+		case config.PolicyActionDeny:
+			return 2
+		case config.PolicyActionRedact:
+			return 1
+		default:
+			return 0
+		}
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	return a
 }

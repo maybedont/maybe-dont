@@ -487,3 +487,109 @@ func TestCELResponsePolicyEngine_ContinuesAfterRuleError(t *testing.T) {
 		})
 	}
 }
+
+// TestCELResponsePolicyEngine_AuditOnlyMatchSetsAuditModeBypass verifies that an
+// audit_only deny or redact match lets the response through unchanged but sets
+// AuditModeBypass and the action it would have taken, as the AI response engine
+// does, while an enforced decision or a fail-open never reports a bypass.
+func TestCELResponsePolicyEngine_AuditOnlyMatchSetsAuditModeBypass(t *testing.T) {
+	sessionLogger := config.NewSessionLogger(zap.NewNop())
+	matchSecret := `response.content[0].text.contains("secret")`
+
+	tests := []struct {
+		name            string
+		policies        []config.ResponsePolicy
+		wantAllowed     bool
+		wantRedacted    bool
+		wantBypass      bool
+		wantFailedOpen  bool
+		wantRecommended config.PolicyAction
+	}{
+		{
+			name:            "audit_only deny",
+			policies:        []config.ResponsePolicy{{Name: "d", Expression: matchSecret, Action: config.PolicyActionDeny, Mode: config.PolicyModeAuditOnly}},
+			wantAllowed:     true,
+			wantBypass:      true,
+			wantRecommended: config.PolicyActionDeny,
+		},
+		{
+			name:            "audit_only redact",
+			policies:        []config.ResponsePolicy{{Name: "r", Expression: matchSecret, Action: config.PolicyActionRedact, Mode: config.PolicyModeAuditOnly}},
+			wantAllowed:     true,
+			wantBypass:      true,
+			wantRecommended: config.PolicyActionRedact,
+		},
+		{
+			name: "audit_only redact and deny recommends deny",
+			policies: []config.ResponsePolicy{
+				{Name: "r", Expression: matchSecret, Action: config.PolicyActionRedact, Mode: config.PolicyModeAuditOnly},
+				{Name: "d", Expression: matchSecret, Action: config.PolicyActionDeny, Mode: config.PolicyModeAuditOnly},
+			},
+			wantAllowed:     true,
+			wantBypass:      true,
+			wantRecommended: config.PolicyActionDeny,
+		},
+		{
+			name: "enforced deny wins over audit_only deny",
+			policies: []config.ResponsePolicy{
+				{Name: "a", Expression: matchSecret, Action: config.PolicyActionDeny, Mode: config.PolicyModeAuditOnly},
+				{Name: "d", Expression: matchSecret, Action: config.PolicyActionDeny},
+			},
+			wantAllowed:     false,
+			wantRecommended: config.PolicyActionDeny,
+		},
+		{
+			name: "enforced redact applies and audit_only deny is recommended",
+			policies: []config.ResponsePolicy{
+				{Name: "a", Expression: matchSecret, Action: config.PolicyActionDeny, Mode: config.PolicyModeAuditOnly},
+				{Name: "r", Expression: matchSecret, Action: config.PolicyActionRedact},
+			},
+			wantAllowed:     true,
+			wantRedacted:    true,
+			wantRecommended: config.PolicyActionDeny,
+		},
+		{
+			name: "enforced redact with audit_only redact",
+			policies: []config.ResponsePolicy{
+				{Name: "a", Expression: matchSecret, Action: config.PolicyActionRedact, Mode: config.PolicyModeAuditOnly},
+				{Name: "r", Expression: matchSecret, Action: config.PolicyActionRedact},
+			},
+			wantAllowed:     true,
+			wantRedacted:    true,
+			wantRecommended: config.PolicyActionRedact,
+		},
+		{
+			name: "fail_open outranks audit_only deny",
+			policies: []config.ResponsePolicy{
+				{Name: "broken", Expression: `response.content[5].text == "x"`, Action: config.PolicyActionDeny},
+				{Name: "a", Expression: matchSecret, Action: config.PolicyActionDeny, Mode: config.PolicyModeAuditOnly},
+			},
+			wantAllowed:    true,
+			wantFailedOpen: true,
+		},
+		{
+			name:            "no match",
+			policies:        []config.ResponsePolicy{{Name: "d", Expression: `response.content[0].text.contains("nope")`, Action: config.PolicyActionDeny, Mode: config.PolicyModeAuditOnly}},
+			wantAllowed:     true,
+			wantRecommended: config.PolicyActionAllow,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			engine, err := NewCELResponsePolicyEngine(context.Background(), sessionLogger)
+			require.NoError(t, err)
+			require.NoError(t, engine.LoadPolicies(tt.policies, config.PolicyModeEnforce))
+
+			result := &mcp.CallToolResult{Content: []mcp.Content{mcp.TextContent{Type: "text", Text: "a secret value"}}}
+			results, err := engine.EvaluateResponse(context.Background(), mcp.CallToolRequest{}, result, nil)
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.wantAllowed, results.Allowed)
+			assert.Equal(t, tt.wantRedacted, results.RedactedContent != nil)
+			assert.Equal(t, tt.wantBypass, results.AuditModeBypass)
+			assert.Equal(t, tt.wantFailedOpen, results.FailedOpen)
+			assert.Equal(t, tt.wantRecommended, results.RecommendedAction)
+		})
+	}
+}
