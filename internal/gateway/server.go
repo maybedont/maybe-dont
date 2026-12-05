@@ -1168,7 +1168,9 @@ func (g *Gateway) getOrConnectSessionClient(ctx context.Context, sessionID, clie
 	if !ok {
 		// GetSessionClient's error would send the agent to discover a
 		// server that isn't configured.
-		return nil, fmt.Errorf("no downstream server named '%s' is configured", clientName)
+		return nil, &DownstreamNotConnectedError{
+			message: fmt.Sprintf("no downstream server named '%s' is configured", clientName),
+		}
 	}
 	if cfg.Auth.PassThrough.Enabled {
 		return nil, err

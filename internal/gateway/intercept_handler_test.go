@@ -715,6 +715,7 @@ func TestInterceptHandler_AuditEntry_ResponsePhase(t *testing.T) {
 				},
 			},
 			expectAction:   "redact",
+			expectReason:   "response_policy",
 			expectRespVal:  true,
 			expectRedacted: true,
 		},
@@ -1292,6 +1293,7 @@ func TestInterceptHandler_ResponsePhase_FailOpen(t *testing.T) {
 	entries := auditWriter.getEntries()
 	require.Len(t, entries, 1)
 	assert.Equal(t, "allow", entries[0].Action)
+	assert.Equal(t, string(ActionReasonFailOpen), entries[0].ActionReason)
 }
 
 // --- mergeShellResults Edge Case Tests ---
@@ -1834,6 +1836,98 @@ func TestErrorThenAuditOnlyDeny_ActionReasonFailOpen(t *testing.T) {
 			require.Len(t, entries, 1)
 			assert.Equal(t, "allow", entries[0].Action)
 			assert.Equal(t, string(ActionReasonFailOpen), entries[0].ActionReason)
+		})
+	}
+}
+
+// TestInterceptHandler_ResponsePhase_RecordsRecommendedAction verifies that a
+// response-phase intercept entry records what full enforcement would have done,
+// as the MCP path does, so the audit report puts an audit_only CEL redact in
+// audit_only_redacts and only unenforced denies in the audit-only denials.
+func TestInterceptHandler_ResponsePhase_RecordsRecommendedAction(t *testing.T) {
+	matchSecret := `response.content[0].text.contains("secret")`
+	tests := []struct {
+		name            string
+		policy          config.ResponsePolicy
+		wantAction      string
+		wantReason      ActionReason
+		wantRecommended config.PolicyAction
+		wantAuditRedact int
+		wantAuditDeny   int
+	}{
+		{
+			name:            "audit_only redact",
+			policy:          config.ResponsePolicy{Name: "r", Expression: matchSecret, Action: config.PolicyActionRedact, Mode: config.PolicyModeAuditOnly},
+			wantAction:      "allow",
+			wantReason:      ActionReasonAuditMode,
+			wantRecommended: config.PolicyActionRedact,
+			wantAuditRedact: 1,
+		},
+		{
+			name:            "audit_only deny",
+			policy:          config.ResponsePolicy{Name: "d", Expression: matchSecret, Action: config.PolicyActionDeny, Mode: config.PolicyModeAuditOnly},
+			wantAction:      "allow",
+			wantReason:      ActionReasonAuditMode,
+			wantRecommended: config.PolicyActionDeny,
+			wantAuditDeny:   1,
+		},
+		{
+			name:            "enforced redact",
+			policy:          config.ResponsePolicy{Name: "r", Expression: matchSecret, Action: config.PolicyActionRedact},
+			wantAction:      "redact",
+			wantReason:      ActionReasonResponsePolicy,
+			wantRecommended: config.PolicyActionRedact,
+		},
+		{
+			name:            "enforced deny",
+			policy:          config.ResponsePolicy{Name: "d", Expression: matchSecret, Action: config.PolicyActionDeny},
+			wantAction:      "deny",
+			wantReason:      ActionReasonResponsePolicy,
+			wantRecommended: config.PolicyActionDeny,
+		},
+		{
+			name:            "no match",
+			policy:          config.ResponsePolicy{Name: "d", Expression: `response.content[0].text.contains("nope")`, Action: config.PolicyActionDeny, Mode: config.PolicyModeAuditOnly},
+			wantAction:      "allow",
+			wantRecommended: config.PolicyActionAllow,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger := config.NewSessionLogger(zaptest.NewLogger(t))
+			engine, err := NewCELResponsePolicyEngine(context.Background(), logger)
+			require.NoError(t, err)
+			require.NoError(t, engine.LoadPolicies([]config.ResponsePolicy{tt.policy}, config.PolicyModeEnforce))
+			chain := NewResponseValidationChain(logger, NewResponseCELValidationHandler(logger, engine))
+			auditWriter := &mockAuditWriter{}
+			handler := NewInterceptHandler(InterceptHandlerConfig{
+				Enabled:     true,
+				Logger:      logger,
+				Version:     "1.0.0-test",
+				Evaluator:   &PolicyEvaluator{ResponseChain: chain, Logger: logger},
+				AuditWriter: auditWriter,
+			})
+
+			_, code := sendIntercept(t, handler, `{"event": "tools/call", "phase": "response", "payload": {"name": "test_tool", "result": {"content": [{"type": "text", "text": "a secret value"}]}}}`)
+			assert.Equal(t, http.StatusOK, code)
+
+			entries := auditWriter.getEntries()
+			require.Len(t, entries, 1)
+			assert.Equal(t, tt.wantAction, entries[0].Action)
+			assert.Equal(t, string(tt.wantReason), entries[0].ActionReason)
+			assert.Equal(t, string(tt.wantRecommended), entries[0].RecommendedAction)
+
+			line, err := json.Marshal(entries[0])
+			require.NoError(t, err)
+			cfg := &config.Config{}
+			cfg.NativeTools.AuditReport.Enabled = true
+			cfg.NativeTools.AuditReport.MaxEntries = 1000
+			reportHandler := NewNativeToolsHandler(cfg, newTestLogger(t), writeRawAuditLog(t, string(line)+"\n"))
+			_, stats, err := reportHandler.getEntriesForReport(context.Background(), "7d")
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantAuditRedact, stats.AuditOnlyRedacts)
+			assert.Equal(t, tt.wantAuditDeny, stats.AuditOnlyDenials)
 		})
 	}
 }

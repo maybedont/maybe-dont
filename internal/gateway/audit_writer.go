@@ -88,7 +88,9 @@ func (w *JSONLAuditWriter) Write(entry *AuditEntry) (bool, error) {
 		return false, nil
 	}
 
-	// Apply filter
+	// Apply filter. deny_only keeps blocked calls only, so it intentionally
+	// drops redact entries (the caller still got a response) and allowed calls
+	// that failed downstream.
 	if w.filter == "deny_only" && entry.Action != string(config.PolicyActionDeny) {
 		return false, nil
 	}

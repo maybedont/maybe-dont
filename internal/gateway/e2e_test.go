@@ -98,10 +98,45 @@ type e2eGateway struct {
 	auditPath string
 }
 
-// startE2EGateway writes configYAML (with %s for the listen address) and a CEL
-// rule file denying "*__blocked" into a temp config dir, loads it through the
-// normal config loader and starts the gateway on a free port.
+// e2eDefaultRequestValidation is the request_validation block most e2e tests
+// use: an enforced CEL rule file denying "*__blocked".
+const e2eDefaultRequestValidation = `request_validation:
+  cel:
+    enabled: true
+    mode: enforce
+    rules_file: cel_request_rules.yaml
+  ai:
+    enabled: false
+`
+
+// e2eGatewayOptions configures startE2EGatewayWithOptions. Only downstreams
+// is required; the zero value of every other field keeps the defaults.
+type e2eGatewayOptions struct {
+	// downstreams is the YAML under downstream_mcp_servers.
+	downstreams string
+	// requestValidation replaces e2eDefaultRequestValidation.
+	requestValidation string
+	// extraConfig is appended as top-level YAML, e.g. response_validation
+	// or validation.ai blocks.
+	extraConfig string
+	// files are extra files, such as rule files, written to the config dir.
+	files map[string]string
+	// beforeStart runs after the gateway is built and before it starts, so
+	// tests can swap in a mock AI provider.
+	beforeStart func(gw *Gateway)
+}
+
+// startE2EGateway starts a gateway with the default e2e config, a CEL rule
+// file denying "*__blocked", and the given downstreams.
 func startE2EGateway(t *testing.T, downstreamsYAML string) *e2eGateway {
+	t.Helper()
+	return startE2EGatewayWithOptions(t, e2eGatewayOptions{downstreams: downstreamsYAML})
+}
+
+// startE2EGatewayWithOptions writes the config and a CEL rule file denying
+// "*__blocked" (plus opts.files) into a temp config dir, loads it through the
+// normal config loader and starts the gateway on a free port.
+func startE2EGatewayWithOptions(t *testing.T, opts e2eGatewayOptions) *e2eGateway {
 	t.Helper()
 
 	configDir := t.TempDir()
@@ -115,6 +150,14 @@ func startE2EGateway(t *testing.T, downstreamsYAML string) *e2eGateway {
     message: blocked by e2e rule
 `
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "cel_request_rules.yaml"), []byte(rules), 0o600))
+	for name, content := range opts.files {
+		require.NoError(t, os.WriteFile(filepath.Join(configDir, name), []byte(content), 0o600))
+	}
+
+	requestValidation := opts.requestValidation
+	if requestValidation == "" {
+		requestValidation = e2eDefaultRequestValidation
+	}
 
 	cfgYAML := fmt.Sprintf(`server:
   type: http
@@ -123,18 +166,12 @@ logger:
   level: error
 audit:
   path: maybedont-audit.log
-request_validation:
-  cel:
-    enabled: true
-    mode: enforce
-    rules_file: cel_request_rules.yaml
-  ai:
-    enabled: false
+%s%s
 native_tools:
   audit_report:
     enabled: false
 downstream_mcp_servers:
-%s`, addr, downstreamsYAML)
+%s`, addr, requestValidation, opts.extraConfig, opts.downstreams)
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "maybe-dont.yaml"), []byte(cfgYAML), 0o600))
 
 	viper.Reset()
@@ -146,6 +183,9 @@ downstream_mcp_servers:
 	logger := config.NewSessionLogger(zaptest.NewLogger(t))
 	gw, err := New(ctx, cfg, logger, "e2e", logDir)
 	require.NoError(t, err)
+	if opts.beforeStart != nil {
+		opts.beforeStart(gw)
+	}
 	require.NoError(t, gw.Start(ctx))
 	t.Cleanup(func() {
 		cancel()

@@ -312,7 +312,8 @@ func TestDownstreamCallError(t *testing.T) {
 // them to the agent unwrapped, so each must say on its own what is wrong: a
 // missing session asks for rediscovery, a pass-through client asks for
 // credentials and discovery, and a name no config entry has says so instead of
-// sending the agent to discover a server that doesn't exist.
+// sending the agent to discover a server that doesn't exist. Each also maps to
+// the downstream_error class its audit entry records.
 func TestGetOrConnectSessionClientErrors(t *testing.T) {
 	const sessionID = "test-session"
 
@@ -322,24 +323,28 @@ func TestGetOrConnectSessionClientErrors(t *testing.T) {
 		clientName     string
 		wantExpired    bool
 		wantErrMessage string
+		wantClass      DownstreamErrorClass
 	}{
 		{
 			name:        "session does not exist",
 			sessionID:   "missing-session",
 			clientName:  "secure",
 			wantExpired: true,
+			wantClass:   DownstreamErrorSessionExpired,
 		},
 		{
 			name:           "pass-through client not connected",
 			sessionID:      sessionID,
 			clientName:     "secure",
 			wantErrMessage: "client 'secure' not connected for this session. Call 'maybedont__discover_tools' with client filter 'secure' to connect",
+			wantClass:      DownstreamErrorNotConnected,
 		},
 		{
 			name:           "client not configured",
 			sessionID:      sessionID,
 			clientName:     "unknown",
 			wantErrMessage: "no downstream server named 'unknown' is configured",
+			wantClass:      DownstreamErrorNotConnected,
 		},
 	}
 
@@ -365,6 +370,7 @@ func TestGetOrConnectSessionClientErrors(t *testing.T) {
 			clientInfo, err := gw.getOrConnectSessionClient(ctx, tt.sessionID, tt.clientName)
 			require.Error(t, err)
 			assert.Nil(t, clientInfo)
+			assert.Equal(t, tt.wantClass, sessionClientErrorClass(err))
 			if tt.wantExpired {
 				var expired *SessionExpiredError
 				assert.ErrorAs(t, err, &expired)

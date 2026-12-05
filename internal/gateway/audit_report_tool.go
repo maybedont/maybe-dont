@@ -44,6 +44,7 @@ type AuditReportStatistics struct {
 	TotalRequests    int            `json:"total_requests"`
 	SuccessCount     int            `json:"success_count"`
 	DeniedCount      int            `json:"denied_count"`
+	RedactedCount    int            `json:"redacted_count"`
 	ErrorCount       int            `json:"error_count"`
 	UniqueTools      int            `json:"unique_tools"`
 	UniqueClients    int            `json:"unique_clients"`
@@ -51,6 +52,7 @@ type AuditReportStatistics struct {
 	TopClients       map[string]int `json:"top_clients"`
 	DeniedByPolicy   map[string]int `json:"denied_by_policy"`
 	AuditOnlyDenials int            `json:"audit_only_denials"` // Requests that would have been denied if not in audit_only mode
+	AuditOnlyRedacts int            `json:"audit_only_redacts"` // Responses that would have been redacted if not in audit_only mode
 	TimeoutFailures  int            `json:"timeout_failures"`   // Requests that failed open due to policy evaluation timeouts
 	SuccessfulDenies int            `json:"successful_denies"`  // Requests that were correctly denied by enabled policies
 }
@@ -234,13 +236,20 @@ func (h *NativeToolsHandler) getEntriesForReport(ctx context.Context, timeRangeS
 		if ActionReason(entry.Audit.ActionReason) != ActionReasonAsyncCompletion {
 			stats.TotalRequests++
 
-			// Count by action (allow/deny)
-			switch entry.Audit.Action {
-			case string(config.PolicyActionAllow):
+			// Count each request in exactly one outcome. A call that policy
+			// allowed but that failed before or at the downstream is an error,
+			// not a success, so downstream_error is checked before the action.
+			// Unknown actions are also counted as errors.
+			switch {
+			case entry.Audit.DownstreamError != "":
+				stats.ErrorCount++
+			case entry.Audit.Action == string(config.PolicyActionAllow):
 				stats.SuccessCount++
-			case string(config.PolicyActionDeny):
+			case entry.Audit.Action == string(config.PolicyActionDeny):
 				stats.DeniedCount++
 				stats.SuccessfulDenies++ // Track successful denials
+			case entry.Audit.Action == string(config.PolicyActionRedact):
+				stats.RedactedCount++
 			default:
 				stats.ErrorCount++
 			}
@@ -260,12 +269,24 @@ func (h *NativeToolsHandler) getEntriesForReport(ctx context.Context, timeRangeS
 				}
 			}
 
-			// Track audit_mode and fail_open using the top-level action_reason field
-			// This counts requests (not individual rules) that were affected
-			switch ActionReason(entry.Audit.ActionReason) {
-			case ActionReasonAuditMode:
+			// Count requests (not individual rules) that audit_only rules or a
+			// fail-open affected, each in at most one audit-only bucket.
+			//
+			// A deny recommendation the gateway didn't enforce is an audit-only
+			// denial whatever the action_reason: an enforced response redact sets
+			// response_policy over an audit_only request deny. CLI and intercept
+			// request rows record audit_mode without a recommendation, so those
+			// are denials too.
+			auditMode := ActionReason(entry.Audit.ActionReason) == ActionReasonAuditMode
+			recommended := entry.Audit.RecommendedAction
+			switch {
+			case auditMode && recommended == string(config.PolicyActionRedact):
+				stats.AuditOnlyRedacts++
+			case entry.Audit.Action != string(config.PolicyActionDeny) &&
+				(recommended == string(config.PolicyActionDeny) || auditMode):
 				stats.AuditOnlyDenials++
-			case ActionReasonFailOpen:
+			}
+			if ActionReason(entry.Audit.ActionReason) == ActionReasonFailOpen {
 				stats.TimeoutFailures++
 			}
 		}
@@ -424,13 +445,14 @@ func (h *NativeToolsHandler) prepareEntrySummary(entries []AuditLogEntry, stats 
 	var summary string
 
 	summary += fmt.Sprintf("Total Requests: %d\n", stats.TotalRequests)
-	summary += fmt.Sprintf("Success: %d, Denied: %d, Errors: %d\n", stats.SuccessCount, stats.DeniedCount, stats.ErrorCount)
+	summary += fmt.Sprintf("Success: %d, Denied: %d, Redacted: %d, Errors: %d\n", stats.SuccessCount, stats.DeniedCount, stats.RedactedCount, stats.ErrorCount)
 	summary += fmt.Sprintf("Unique Tools: %d, Unique Clients: %d\n\n", stats.UniqueTools, stats.UniqueClients)
 
 	// Policy effectiveness metrics (important for highlighting)
 	summary += "Policy Effectiveness Metrics:\n"
 	summary += fmt.Sprintf("  - Successful Denials (blocked harmful requests): %d\n", stats.SuccessfulDenies)
 	summary += fmt.Sprintf("  - Audit-Only Denials (would be denied if enabled): %d\n", stats.AuditOnlyDenials)
+	summary += fmt.Sprintf("  - Audit-Only Redactions (would be redacted if enabled): %d\n", stats.AuditOnlyRedacts)
 	summary += fmt.Sprintf("  - Timeout Failures (failed open due to timeouts): %d\n\n", stats.TimeoutFailures)
 
 	// Top tools
@@ -493,7 +515,7 @@ func describeAuditSubject(audit *AuditEntry) (string, any) {
 // collectAuditOnlySamples gathers sample entries where audit-only policies would have denied the request
 func (h *NativeToolsHandler) collectAuditOnlySamples(entries []AuditLogEntry) string {
 	var summary string
-	summary += "\nSample Audit-Only Denials (would be blocked if policies enabled):\n"
+	summary += "\nSample Audit-Only Decisions (would be denied or redacted if policies enabled):\n"
 	count := 0
 
 	for _, entry := range entries {
@@ -729,6 +751,7 @@ func (h *NativeToolsHandler) formatReportAsMarkdown(report *AuditReportResponse,
 	md += fmt.Sprintf("| Total Requests | %d |\n", report.Statistics.TotalRequests)
 	md += fmt.Sprintf("| Successful | %d |\n", report.Statistics.SuccessCount)
 	md += fmt.Sprintf("| Denied | %d |\n", report.Statistics.DeniedCount)
+	md += fmt.Sprintf("| Redacted | %d |\n", report.Statistics.RedactedCount)
 	md += fmt.Sprintf("| Errors | %d |\n", report.Statistics.ErrorCount)
 	md += fmt.Sprintf("| Unique Tools | %d |\n", report.Statistics.UniqueTools)
 	md += fmt.Sprintf("| Unique Clients | %d |\n\n", report.Statistics.UniqueClients)
@@ -739,6 +762,7 @@ func (h *NativeToolsHandler) formatReportAsMarkdown(report *AuditReportResponse,
 	md += "|--------|-------|-------------|\n"
 	md += fmt.Sprintf("| Successful Denials | %d | Harmful requests blocked by enabled policies |\n", report.Statistics.SuccessfulDenies)
 	md += fmt.Sprintf("| Audit-Only Denials | %d | Would be blocked if policies were enabled |\n", report.Statistics.AuditOnlyDenials)
+	md += fmt.Sprintf("| Audit-Only Redactions | %d | Would be redacted if policies were enabled |\n", report.Statistics.AuditOnlyRedacts)
 	md += fmt.Sprintf("| Timeout Failures | %d | Failed open due to policy evaluation timeouts |\n\n", report.Statistics.TimeoutFailures)
 
 	if len(report.Concerns) > 0 {
