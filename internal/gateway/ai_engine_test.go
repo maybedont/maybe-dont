@@ -688,7 +688,8 @@ func TestAIPolicyEngine_UsesSharedBlockingBudget(t *testing.T) {
 
 func TestFormatAuditError(t *testing.T) {
 	// Tests the formatAuditError helper function that formats errors for the audit log
-	// as "category: message" with truncation for long messages.
+	// as "category: message" with truncation for long messages, without repeating
+	// the category of a provider error and with credentials redacted.
 
 	tests := []struct {
 		name           string
@@ -737,6 +738,18 @@ func TestFormatAuditError(t *testing.T) {
 			category:       "api_error",
 			err:            fmt.Errorf("This is a very long error message that exceeds the maximum length of 100 characters and should be truncated for the audit log"),
 			expectedOutput: "api_error: This is a very long error message that exceeds the maximum length of 100 characters and should be tr...",
+		},
+		{
+			name:           "provider error does not repeat the category",
+			category:       ErrCategoryAuthError,
+			err:            &AIProviderError{Category: ErrCategoryAuthError, Message: "authentication failed", StatusCode: 401},
+			expectedOutput: "auth_error: authentication failed (HTTP 401)",
+		},
+		{
+			name:           "credentials redacted before truncation",
+			category:       "api_error",
+			err:            fmt.Errorf("upstream said: Authorization: Bearer sk-FAKE_SECRET"),
+			expectedOutput: "api_error: upstream said: Authorization: Bearer [REDACTED]",
 		},
 		{
 			name:           "exactly 100 chars not truncated",

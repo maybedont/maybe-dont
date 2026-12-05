@@ -111,15 +111,19 @@ type NativeToolsHandler struct {
 	toolsProvider        RegisteredToolsProvider
 	sessionProvider      SessionProvider
 	discoveryProvider    PassThroughDiscoveryProvider
+	// newAIProviderClient builds the AI client generate_audit_report calls;
+	// tests replace it to inject provider failures.
+	newAIProviderClient func(*config.Config) AIProviderClient
 }
 
 // NewNativeToolsHandler creates a new native tools handler.
 // auditLogPath is the full resolved path to the audit log file.
 func NewNativeToolsHandler(cfg *config.Config, logger *config.SessionLogger, auditLogPath string) *NativeToolsHandler {
 	return &NativeToolsHandler{
-		config:       cfg,
-		logger:       logger,
-		auditLogPath: auditLogPath,
+		config:              cfg,
+		logger:              logger,
+		auditLogPath:        auditLogPath,
+		newAIProviderClient: NewAIProviderClient,
 	}
 }
 

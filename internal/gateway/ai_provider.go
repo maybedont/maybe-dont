@@ -3,11 +3,16 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/maybedont/maybe-dont/internal/config"
+	"github.com/maybedont/maybe-dont/internal/redact"
 )
 
 // AIProviderClient is the provider-agnostic interface for AI API calls.
@@ -150,16 +155,55 @@ type AIProviderError struct {
 	// Retryable indicates whether the operation can be retried.
 	Retryable bool
 
-	// Cause is the underlying error, if any.
+	// StatusCode is the HTTP status of the provider's error response, or 0
+	// when no response was received (network error, timeout, cancellation).
+	StatusCode int
+
+	// ResponseSnippet is the start of the provider's error response body,
+	// redacted and cut to maxResponseSnippetBytes. Providers and proxies can
+	// echo the request's credentials in an error body, so the raw body is
+	// never kept.
+	ResponseSnippet string
+
+	// Cause is the underlying error, if any. Errors from sending the request
+	// are redacted (see redact.Error), since a *url.Error quotes the request
+	// URL with validation.ai.query_params in it.
 	Cause error
 }
 
+// maxResponseSnippetBytes bounds the response body text kept on an
+// AIProviderError: enough to show the provider's message, short enough for a
+// log line or an audit entry.
+const maxResponseSnippetBytes = 200
+
+// maxResponseRedactBytes bounds how much of an error body is redacted before
+// the snippet is cut, so a huge body isn't run through every pattern.
+const maxResponseRedactBytes = 4096
+
 // Error implements the error interface.
 func (e *AIProviderError) Error() string {
-	if e.Cause != nil {
+	switch {
+	case e.StatusCode != 0:
+		return fmt.Sprintf("%s: %s (%s)", e.Category, e.Message, e.Detail())
+	case e.Cause != nil:
 		return fmt.Sprintf("%s: %s (cause: %v)", e.Category, e.Message, e.Cause)
 	}
 	return fmt.Sprintf("%s: %s", e.Category, e.Message)
+}
+
+// Detail returns what went wrong below the category: "HTTP <status>" and the
+// response snippet for an error response, otherwise the cause's text, or ""
+// when there is neither.
+func (e *AIProviderError) Detail() string {
+	switch {
+	case e.StatusCode != 0 && e.ResponseSnippet != "":
+		return fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.ResponseSnippet)
+	case e.StatusCode != 0:
+		return fmt.Sprintf("HTTP %d", e.StatusCode)
+	case e.Cause != nil:
+		return e.Cause.Error()
+	}
+	return ""
 }
 
 // Unwrap returns the underlying error for use with errors.Is/errors.As.
@@ -248,4 +292,79 @@ func parseEndpointURL(endpoint string) (host, path string) {
 	// Note: Query params intentionally not included (may contain secrets like api-version tokens)
 
 	return host, path
+}
+
+// newProviderSecrets returns the configured credentials a provider removes
+// verbatim from its error text: the API key, every query parameter value and
+// every custom header value. A provider or proxy can echo them in a form no
+// pattern recognizes, such as Azure's "api-key: <hex>" header or a proxy's
+// custom auth header. Header and query parameter values that aren't secret
+// are removed too; losing them from an error message costs little next to
+// leaking a credential that was configured in one of them.
+func newProviderSecrets(cfg *config.Config) redact.Secrets {
+	aiCfg := cfg.Validation.AI
+	values := make([]string, 0, 1+len(aiCfg.QueryParams)+len(aiCfg.Headers))
+	values = append(values, aiCfg.APIKey)
+	for _, v := range aiCfg.QueryParams {
+		values = append(values, v)
+	}
+	for _, v := range aiCfg.Headers {
+		values = append(values, v)
+	}
+	return redact.NewSecrets(values...)
+}
+
+// newProviderRequestError converts an error from sending a request to an AI
+// provider, before any response arrived, into an AIProviderError.
+// providerName names the provider in the timeout message. The cause is
+// redacted with secrets and the patterns: it is a *url.Error that quotes the
+// request URL, query parameters included.
+func newProviderRequestError(providerName string, err error, secrets redact.Secrets) *AIProviderError {
+	cause := secrets.Error(err)
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return &AIProviderError{Category: ErrCategoryTimeout, Message: "request to " + providerName + " timed out", Cause: cause}
+	case errors.Is(err, context.Canceled):
+		return &AIProviderError{Category: ErrCategoryCanceled, Message: "request was canceled", Cause: cause}
+	}
+	// Network errors are generally transient
+	return &AIProviderError{Category: ErrCategoryAPIError, Message: "network error", Retryable: true, Cause: cause}
+}
+
+// newProviderStatusError converts a non-200 response from an AI provider into
+// an AIProviderError that keeps the status code and a snippet of the body
+// redacted with secrets and the patterns, never the raw body.
+func newProviderStatusError(statusCode int, body []byte, secrets redact.Secrets) *AIProviderError {
+	providerErr := &AIProviderError{StatusCode: statusCode, ResponseSnippet: responseSnippet(body, secrets)}
+	switch {
+	case statusCode == http.StatusTooManyRequests:
+		providerErr.Category, providerErr.Message, providerErr.Retryable = ErrCategoryRateLimited, "rate limited", true
+	case statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden:
+		providerErr.Category, providerErr.Message = ErrCategoryAuthError, "authentication failed"
+	case statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity:
+		providerErr.Category, providerErr.Message = ErrCategoryInvalidRequest, "invalid request"
+	case statusCode >= 500 && statusCode < 600:
+		providerErr.Category, providerErr.Message, providerErr.Retryable = ErrCategoryAPIError, "server error", true
+	default:
+		providerErr.Category, providerErr.Message = ErrCategoryAPIError, "API error"
+	}
+	return providerErr
+}
+
+// responseSnippet returns the start of an error response body for an
+// AIProviderError. The body is redacted before it is cut, so a cut can't
+// split a credential and leave part of it unmatched.
+func responseSnippet(body []byte, secrets redact.Secrets) string {
+	if len(body) > maxResponseRedactBytes {
+		body = body[:maxResponseRedactBytes]
+	}
+	text := secrets.Text(strings.TrimSpace(string(body)))
+	if len(text) <= maxResponseSnippetBytes {
+		return text
+	}
+	cut := maxResponseSnippetBytes
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut] + "..."
 }
