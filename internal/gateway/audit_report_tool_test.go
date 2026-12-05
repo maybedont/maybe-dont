@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -285,6 +286,133 @@ func TestParseTimeRange(t *testing.T) {
 				assert.Equal(t, tc.expected, result,
 					"ParseTimeRange(%q) should return %v", tc.input, tc.expected)
 			}
+		})
+	}
+}
+
+func TestGetEntriesForReport_IncludesEntriesWithoutTool(t *testing.T) {
+	// Tests that a report over a mixed log counts CLI entries (which have no tool
+	// section) without panicking, keeps tool/client stats to entries that have a
+	// tool, and lists CLI denials in the sample sections sent to the AI.
+	auditPath := writeDirectAuditLog(t, []auditLogFixture{
+		{id: "mcp-allow", source: "mcp", tool: fixtureGitHubTool, action: "allow"},
+		{id: "cli-allow", source: "cli", cli: &AuditCLIInfo{Command: "ls"}, action: "allow"},
+		{id: "cli-deny", source: "cli", cli: fixtureGhCLI, action: "deny"},
+		{id: "cli-audit", source: "cli", cli: &AuditCLIInfo{Command: "kubectl", Arguments: []string{"delete", "pod"}}, action: "allow", actionReason: "audit_mode"},
+		{id: "cli-failopen", source: "cli", cli: &AuditCLIInfo{Command: "aws", Arguments: []string{"s3", "rm"}}, action: "allow", actionReason: "fail_open"},
+		{id: "mcp-deny", source: "mcp", tool: fixtureGitHubTool, action: "deny", actionReason: "request_policy"},
+	})
+
+	cfg := &config.Config{}
+	cfg.NativeTools.AuditReport.Enabled = true
+	cfg.NativeTools.AuditReport.MaxEntries = 1000
+	handler := NewNativeToolsHandler(cfg, newTestLogger(t), auditPath)
+
+	entries, stats, err := handler.getEntriesForReport(context.Background(), "7d")
+	require.NoError(t, err)
+	require.Len(t, entries, 6)
+
+	assert.Equal(t, 6, stats.TotalRequests)
+	assert.Equal(t, 4, stats.SuccessCount)
+	assert.Equal(t, 2, stats.DeniedCount)
+	assert.Equal(t, 1, stats.AuditOnlyDenials)
+	assert.Equal(t, 1, stats.TimeoutFailures)
+	assert.Equal(t, map[string]int{"github__create_issue": 2}, stats.TopTools)
+	assert.Equal(t, 1, stats.UniqueTools)
+	assert.Equal(t, 1, stats.UniqueClients)
+
+	var summary string
+	require.NotPanics(t, func() { summary = handler.prepareEntrySummary(entries, stats) })
+	assert.Contains(t, summary, "CLI: gh", "CLI denial should appear in the denied samples")
+	assert.Contains(t, summary, "CLI: kubectl", "CLI audit-only denial should appear in its samples")
+	assert.Contains(t, summary, "CLI: aws", "CLI fail-open entry should appear in its samples")
+}
+
+func TestGetEntriesForReport_AsyncCompletionRowsNotCountedAsRequests(t *testing.T) {
+	// Tests that async_completion follow-up rows, which repeat the original action
+	// after AI rules finish, don't count as extra requests, while the AI denials
+	// recorded only on those rows still reach the denied-by-policy tally. The denied
+	// samples sent to the AI must agree with the totals, listing each request once.
+	asyncAIDeny := &AuditValidationInfo{AI: &AuditAIResult{Action: "deny", DecidingRule: "ai-no-destructive"}}
+	tests := []struct {
+		name         string
+		fixtures     []auditLogFixture
+		wantTotal    int
+		wantSuccess  int
+		wantDenied   int
+		wantTopTools map[string]int
+		wantByPolicy map[string]int
+		// wantDeniedSamples counts lines in the "Sample Denied Requests" section.
+		wantDeniedSamples int
+	}{
+		{
+			name: "CLI deny with async deny",
+			fixtures: []auditLogFixture{
+				{id: "cli-1", source: "cli", cli: fixtureGhCLI, action: "deny", actionReason: "request_policy"},
+				{id: "cli-1-async", source: "cli", cli: fixtureGhCLI, action: "deny", actionReason: "async_completion", requestValidation: asyncAIDeny},
+			},
+			wantTotal: 1, wantSuccess: 0, wantDenied: 1,
+			wantTopTools:      map[string]int{},
+			wantByPolicy:      map[string]int{"ai-no-destructive": 1},
+			wantDeniedSamples: 1,
+		},
+		{
+			name: "CLI allow with async AI deny",
+			fixtures: []auditLogFixture{
+				{id: "cli-1", source: "cli", cli: fixtureGhCLI, action: "allow"},
+				{id: "cli-1-async", source: "cli", cli: fixtureGhCLI, action: "allow", actionReason: "async_completion", requestValidation: asyncAIDeny},
+			},
+			wantTotal: 1, wantSuccess: 1, wantDenied: 0,
+			wantTopTools: map[string]int{},
+			wantByPolicy: map[string]int{"ai-no-destructive": 1},
+		},
+		{
+			name: "intercept deny with async completion",
+			fixtures: []auditLogFixture{
+				{id: "int-1", source: "intercept", tool: fixtureGitHubTool, action: "deny", actionReason: "request_policy"},
+				{id: "int-1-async", source: "intercept", tool: fixtureGitHubTool, action: "deny", actionReason: "async_completion", requestValidation: asyncAIDeny},
+			},
+			wantTotal: 1, wantSuccess: 0, wantDenied: 1,
+			wantTopTools:      map[string]int{"github__create_issue": 1},
+			wantByPolicy:      map[string]int{"ai-no-destructive": 1},
+			wantDeniedSamples: 1,
+		},
+		{
+			name: "mixed CLI, intercept and MCP",
+			fixtures: []auditLogFixture{
+				{id: "mcp-1", source: "mcp", tool: fixtureGitHubTool, action: "allow"},
+				{id: "cli-1", source: "cli", cli: fixtureGhCLI, action: "allow"},
+				{id: "int-1", source: "intercept", tool: fixtureGitHubTool, action: "allow"},
+				{id: "cli-1-async", source: "cli", cli: fixtureGhCLI, action: "allow", actionReason: "async_completion"},
+				{id: "int-1-async", source: "intercept", tool: fixtureGitHubTool, action: "allow", actionReason: "async_completion"},
+			},
+			wantTotal: 3, wantSuccess: 3, wantDenied: 0,
+			wantTopTools: map[string]int{"github__create_issue": 2},
+			wantByPolicy: map[string]int{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.NativeTools.AuditReport.Enabled = true
+			cfg.NativeTools.AuditReport.MaxEntries = 1000
+			handler := NewNativeToolsHandler(cfg, newTestLogger(t), writeDirectAuditLog(t, tt.fixtures))
+
+			entries, stats, err := handler.getEntriesForReport(context.Background(), "7d")
+			require.NoError(t, err)
+			assert.Len(t, entries, len(tt.fixtures), "async rows are still returned to the report")
+			assert.Equal(t, tt.wantTotal, stats.TotalRequests)
+			assert.Equal(t, tt.wantSuccess, stats.SuccessCount)
+			assert.Equal(t, tt.wantDenied, stats.DeniedCount)
+			assert.Equal(t, 0, stats.ErrorCount)
+			assert.Equal(t, tt.wantTopTools, stats.TopTools)
+			assert.Equal(t, tt.wantByPolicy, stats.DeniedByPolicy)
+
+			summary := handler.prepareEntrySummary(entries, stats)
+			_, deniedSection, found := strings.Cut(summary, "Sample Denied Requests")
+			require.True(t, found, "summary should have a denied samples section")
+			assert.Equal(t, tt.wantDeniedSamples, strings.Count(deniedSection, "\n  - "),
+				"each denied request should be sampled once:\n%s", deniedSection)
 		})
 	}
 }

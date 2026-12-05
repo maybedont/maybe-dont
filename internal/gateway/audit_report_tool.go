@@ -226,41 +226,46 @@ func (h *NativeToolsHandler) getEntriesForReport(ctx context.Context, timeRangeS
 		if entry.Audit == nil {
 			continue
 		}
-		stats.TotalRequests++
+		// An async_completion row is a follow-up to a request that already has its own row,
+		// so it doesn't count as another request. Its late AI results live only on this row,
+		// though, so it still feeds the denied-by-policy tally below.
+		if ActionReason(entry.Audit.ActionReason) != ActionReasonAsyncCompletion {
+			stats.TotalRequests++
 
-		// Count by action (allow/deny)
-		switch entry.Audit.Action {
-		case string(config.PolicyActionAllow):
-			stats.SuccessCount++
-		case string(config.PolicyActionDeny):
-			stats.DeniedCount++
-			stats.SuccessfulDenies++ // Track successful denials
-		default:
-			stats.ErrorCount++
-		}
+			// Count by action (allow/deny)
+			switch entry.Audit.Action {
+			case string(config.PolicyActionAllow):
+				stats.SuccessCount++
+			case string(config.PolicyActionDeny):
+				stats.DeniedCount++
+				stats.SuccessfulDenies++ // Track successful denials
+			default:
+				stats.ErrorCount++
+			}
 
-		// Extract tool name and client from the new structure (nil-safe for CLI audit entries)
-		if entry.Audit.Tool != nil {
-			toolName := entry.Audit.Tool.PrefixedName
-			if toolName != "" {
-				stats.TopTools[toolName]++
-				uniqueTools[toolName] = true
+			// Tool and client stats only cover entries with a tool section; CLI validations have none.
+			if entry.Audit.Tool != nil {
+				toolName := entry.Audit.Tool.PrefixedName
+				if toolName != "" {
+					stats.TopTools[toolName]++
+					uniqueTools[toolName] = true
 
-				// Use the client field directly
-				if entry.Audit.Tool.Client != "" {
-					stats.TopClients[entry.Audit.Tool.Client]++
-					uniqueClients[entry.Audit.Tool.Client] = true
+					// Use the client field directly
+					if entry.Audit.Tool.Client != "" {
+						stats.TopClients[entry.Audit.Tool.Client]++
+						uniqueClients[entry.Audit.Tool.Client] = true
+					}
 				}
 			}
-		}
 
-		// Track audit_mode and fail_open using the top-level action_reason field
-		// This counts requests (not individual rules) that were affected
-		switch ActionReason(entry.Audit.ActionReason) {
-		case ActionReasonAuditMode:
-			stats.AuditOnlyDenials++
-		case ActionReasonFailOpen:
-			stats.TimeoutFailures++
+			// Track audit_mode and fail_open using the top-level action_reason field
+			// This counts requests (not individual rules) that were affected
+			switch ActionReason(entry.Audit.ActionReason) {
+			case ActionReasonAuditMode:
+				stats.AuditOnlyDenials++
+			case ActionReasonFailOpen:
+				stats.TimeoutFailures++
+			}
 		}
 
 		// Track denied policies from request validation
@@ -453,18 +458,34 @@ func (h *NativeToolsHandler) prepareEntrySummary(entries []AuditLogEntry, stats 
 		if deniedCount >= 5 {
 			break
 		}
-		if entry.Audit == nil || entry.Audit.Tool == nil {
+		// Skip async_completion rows: they repeat the action of a request that already has
+		// its own row, so sampling them would list the same denial twice.
+		if entry.Audit == nil || ActionReason(entry.Audit.ActionReason) == ActionReasonAsyncCompletion {
 			continue
 		}
 		if entry.Audit.Action == string(config.PolicyActionDeny) {
-			toolName := entry.Audit.Tool.PrefixedName
-			args, _ := json.Marshal(entry.Audit.Tool.Params)
-			summary += fmt.Sprintf("  - Tool: %s, Args: %s\n", toolName, string(args))
+			subject, auditArgs := describeAuditSubject(entry.Audit)
+			args, _ := json.Marshal(auditArgs)
+			summary += fmt.Sprintf("  - %s, Args: %s\n", subject, string(args))
 			deniedCount++
 		}
 	}
 
 	return summary
+}
+
+// describeAuditSubject labels what an audit entry was about for the report samples and
+// returns the arguments recorded for it. CLI validations have no tool section, so they're
+// labeled by command. Intercept entries for shell tools carry both, and the tool wins.
+func describeAuditSubject(audit *AuditEntry) (string, any) {
+	switch {
+	case audit.Tool != nil:
+		return "Tool: " + audit.Tool.PrefixedName, audit.Tool.Params
+	case audit.CLI != nil:
+		return "CLI: " + audit.CLI.Command, audit.CLI.Arguments
+	default:
+		return "Source: " + auditEntrySource(audit), nil
+	}
 }
 
 // collectAuditOnlySamples gathers sample entries where audit-only policies would have denied the request
@@ -477,7 +498,7 @@ func (h *NativeToolsHandler) collectAuditOnlySamples(entries []AuditLogEntry) st
 		if count >= 5 {
 			break
 		}
-		if entry.Audit == nil || entry.Audit.Tool == nil {
+		if entry.Audit == nil {
 			continue
 		}
 
@@ -486,8 +507,8 @@ func (h *NativeToolsHandler) collectAuditOnlySamples(entries []AuditLogEntry) st
 			continue
 		}
 
-		toolName := entry.Audit.Tool.PrefixedName
-		args, _ := json.Marshal(entry.Audit.Tool.Params)
+		subject, auditArgs := describeAuditSubject(entry.Audit)
+		args, _ := json.Marshal(auditArgs)
 
 		// Find the deciding rule from validation results for context
 		rule := ""
@@ -507,9 +528,9 @@ func (h *NativeToolsHandler) collectAuditOnlySamples(entries []AuditLogEntry) st
 		}
 
 		if rule != "" {
-			summary += fmt.Sprintf("  - Tool: %s, Rule: %s, Args: %s\n", toolName, rule, string(args))
+			summary += fmt.Sprintf("  - %s, Rule: %s, Args: %s\n", subject, rule, string(args))
 		} else {
-			summary += fmt.Sprintf("  - Tool: %s, Args: %s\n", toolName, string(args))
+			summary += fmt.Sprintf("  - %s, Args: %s\n", subject, string(args))
 		}
 		count++
 	}
@@ -530,7 +551,7 @@ func (h *NativeToolsHandler) collectTimeoutSamples(entries []AuditLogEntry) stri
 		if count >= 5 {
 			break
 		}
-		if entry.Audit == nil || entry.Audit.Tool == nil {
+		if entry.Audit == nil {
 			continue
 		}
 
@@ -539,7 +560,7 @@ func (h *NativeToolsHandler) collectTimeoutSamples(entries []AuditLogEntry) stri
 			continue
 		}
 
-		toolName := entry.Audit.Tool.PrefixedName
+		subject, _ := describeAuditSubject(entry.Audit)
 
 		// Find error details from validation results for context
 		rule, errMsg := "", ""
@@ -555,9 +576,9 @@ func (h *NativeToolsHandler) collectTimeoutSamples(entries []AuditLogEntry) stri
 		}
 
 		if rule != "" {
-			summary += fmt.Sprintf("  - Tool: %s, Rule: %s, Error: %s\n", toolName, rule, errMsg)
+			summary += fmt.Sprintf("  - %s, Rule: %s, Error: %s\n", subject, rule, errMsg)
 		} else {
-			summary += fmt.Sprintf("  - Tool: %s\n", toolName)
+			summary += fmt.Sprintf("  - %s\n", subject)
 		}
 		count++
 	}

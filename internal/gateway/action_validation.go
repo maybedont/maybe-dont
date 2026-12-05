@@ -372,7 +372,7 @@ func (h *ActionValidationHandler) writeAuditEntryWithValidation(
 						AI: completion.AIDetails,
 					},
 					Action:       action,
-					ActionReason: "async_completion",
+					ActionReason: string(ActionReasonAsyncCompletion),
 					DurationMs:   completion.EvaluationMs,
 				}
 			})

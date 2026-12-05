@@ -21,6 +21,9 @@ const (
 	ActionReasonAuditMode ActionReason = "audit_mode"
 	// ActionReasonFailOpen indicates evaluation couldn't complete (budget exhausted, timeout, errors)
 	ActionReasonFailOpen ActionReason = "fail_open"
+	// ActionReasonAsyncCompletion marks a follow-up entry written when AI rules finish after
+	// the response was sent. It repeats the original action and carries the late AI results.
+	ActionReasonAsyncCompletion ActionReason = "async_completion"
 )
 
 // DeriveAuditActionReason computes the action_reason for an audit entry based on
