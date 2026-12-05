@@ -26,6 +26,12 @@ type CLIValidationRequest struct {
 
 	// ClientInfo contains optional client environment information for audit attribution.
 	ClientInfo *CLIClientInfo `json:"client_info,omitempty"`
+
+	// rawShell is the unsplit shell command string when the request came from
+	// the intercept path. Command and Arguments are a whitespace split of it
+	// that ignores quoting, so logs mask rawShell instead (see maskCLIRequest).
+	// Unexported so API callers can't set it.
+	rawShell string
 }
 
 // CLIClientInfo contains client environment information collected by the CLI wrapper.
@@ -297,14 +303,15 @@ func (h *CLIValidationHandler) writeError(w http.ResponseWriter, status int, cod
 	})
 }
 
-// getAuditArguments returns the arguments to log based on the IncludeArgumentValues config.
-// When IncludeArgumentValues is true, returns full arguments.
-// When false, returns sanitized arguments with values replaced by "[value]".
-func (h *CLIValidationHandler) getAuditArguments(args []string) []string {
+// getAuditCommand returns the command and arguments to record in an audit entry.
+// When IncludeArgumentValues is true, they are recorded as received.
+// When false, argument values are masked (see maskCLIArgv). The CLI proxy sends
+// argv already split, so no shell parsing is needed here.
+func (h *CLIValidationHandler) getAuditCommand(req *CLIValidationRequest) (command string, args []string) {
 	if h.config.IncludeArgumentValues {
-		return args
+		return req.Command, req.Arguments
 	}
-	return extractCLIArgumentFlags(args)
+	return maskCLIRequest(req)
 }
 
 // writeAuditEntry creates and writes an audit entry for a CLI validation request.
@@ -322,13 +329,14 @@ func (h *CLIValidationHandler) writeAuditEntry(
 	}
 
 	now := time.Now().UTC()
+	auditCommand, auditArgs := h.getAuditCommand(req)
 	entry := &AuditEntry{
 		Source:            "cli",
 		ValidationStarted: validationStart.Format(time.RFC3339Nano),
 		CreatedAt:         now.Format(time.RFC3339Nano),
 		CLI: &AuditCLIInfo{
-			Command:          req.Command,
-			Arguments:        h.getAuditArguments(req.Arguments),
+			Command:          auditCommand,
+			Arguments:        auditArgs,
 			WorkingDirectory: req.WorkingDirectory,
 			ClientInfo:       req.ClientInfo,
 		},
@@ -407,15 +415,15 @@ func (h *CLIValidationHandler) writeAuditEntryWithValidation(
 	// Determine action reason (CLI uses no deny reason — the deny action is self-explanatory)
 	actionReason := DeriveAuditActionReason(results.Allowed, results.AuditModeBypass, results.FailedOpen, "")
 
-	// Get arguments to log based on config (full or sanitized)
-	auditArgs := h.getAuditArguments(req.Arguments)
+	// Get the command and arguments to log based on config (full or masked)
+	auditCommand, auditArgs := h.getAuditCommand(req)
 
 	entry := &AuditEntry{
 		Source:            "cli",
 		ValidationStarted: validationStart.Format(time.RFC3339Nano),
 		CreatedAt:         now.Format(time.RFC3339Nano),
 		CLI: &AuditCLIInfo{
-			Command:          req.Command,
+			Command:          auditCommand,
 			Arguments:        auditArgs,
 			WorkingDirectory: req.WorkingDirectory,
 			ClientInfo:       req.ClientInfo,
@@ -444,7 +452,7 @@ func (h *CLIValidationHandler) writeAuditEntryWithValidation(
 					ValidationStarted: validationStart.Format(time.RFC3339Nano),
 					CreatedAt:         time.Now().UTC().Format(time.RFC3339Nano),
 					CLI: &AuditCLIInfo{
-						Command:          req.Command,
+						Command:          auditCommand,
 						Arguments:        auditArgs,
 						WorkingDirectory: req.WorkingDirectory,
 						ClientInfo:       req.ClientInfo,

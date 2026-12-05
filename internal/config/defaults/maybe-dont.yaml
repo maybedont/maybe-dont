@@ -16,11 +16,13 @@ audit:
   filter: all # all or deny_only
   # Include full argument values in audit log entries (CLI commands and MCP tool calls, prompt gets and resource reads).
   # When true (default), full argument values are logged for forensic analysis.
-  # When false, values are left out to protect sensitive data like tokens and passwords.
-  # CLI commands keep only argument flags/names.
-  # MCP tool calls keep only param keys.
-  # MCP prompt gets keep only argument names.
-  # MCP resource reads keep the URI without its query string, fragment or userinfo.
+  # When false, MCP tool calls log only param keys, prompt gets only argument names, and
+  # resource reads the URI without its query string, fragment or userinfo. CLI commands log
+  # only the command, up to 3 lowercase subcommand words (e.g. "gh pr merge", stopping after a
+  # credential verb such as "login" or "password") and flag names; other words become "[value]",
+  # NAME=value env prefixes become "[env]", and compound shell commands (pipes, &&, $(...),
+  # heredocs, export) log only the first command word ("[command]" if it can't be trusted).
+  # AI rule reasons can quote the command and are not masked.
   include_argument_values: true
 
 # Downstream MCP servers configuration

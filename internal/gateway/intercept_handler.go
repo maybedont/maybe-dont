@@ -824,8 +824,9 @@ func (h *InterceptHandler) buildAuditToolInfo(req *InterceptRequest) *AuditToolI
 }
 
 // parseShellCommand extracts the CLI command, arguments, and working directory
-// from an intercept request's payload. Used by both evaluation and audit logging
-// to ensure consistency between what is validated and what is recorded.
+// from an intercept request's payload. It splits on whitespace and ignores shell
+// quoting; issue #177 tracks moving CEL evaluation to real shell parsing. Audit
+// masking already parses with shell rules (see buildAuditCLIInfo).
 func (h *InterceptHandler) parseShellCommand(req *InterceptRequest) *CLIValidationRequest {
 	commandStr, _ := req.Payload.Arguments["command"].(string)
 	parts := strings.Fields(commandStr)
@@ -846,20 +847,29 @@ func (h *InterceptHandler) parseShellCommand(req *InterceptRequest) *CLIValidati
 		Command:          command,
 		Arguments:        args,
 		WorkingDirectory: workingDir,
+		rawShell:         commandStr,
 	}
 }
 
 // buildAuditCLIInfo creates the CLI section of an audit entry for shell tool calls.
-// When IncludeArgumentValues is false, argument values are sanitized to prevent
-// sensitive data (tokens, passwords) from appearing in the audit log.
+// When IncludeArgumentValues is true, it records the same whitespace-split view
+// that CEL evaluates. When false, the raw command string is parsed with shell
+// quoting rules and masked (see maskShellCommand) so tokens and passwords stay
+// out of the audit log.
 func (h *InterceptHandler) buildAuditCLIInfo(req *InterceptRequest) *AuditCLIInfo {
 	parsed := h.parseShellCommand(req)
-	args := parsed.Arguments
-	if !h.config.IncludeArgumentValues {
-		args = extractCLIArgumentFlags(args)
+	if h.config.IncludeArgumentValues {
+		return &AuditCLIInfo{
+			Command:          parsed.Command,
+			Arguments:        parsed.Arguments,
+			WorkingDirectory: parsed.WorkingDirectory,
+		}
 	}
+
+	commandStr, _ := req.Payload.Arguments["command"].(string)
+	command, args := maskShellCommand(commandStr)
 	return &AuditCLIInfo{
-		Command:          parsed.Command,
+		Command:          command,
 		Arguments:        args,
 		WorkingDirectory: parsed.WorkingDirectory,
 	}
