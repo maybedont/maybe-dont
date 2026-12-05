@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1135,17 +1136,26 @@ func expandEnvironmentVariables(v reflect.Value) {
 	}
 }
 
-// ensureDir attempts to create a directory if it doesn't exist.
-// Returns true if the directory exists or was created successfully.
+// ensureDir creates path if it doesn't exist and returns an error naming the path
+// when it can't be used as a directory. Only a missing directory is created: a
+// permission or not-a-directory error from stat is returned as is so the caller can
+// report it instead of silently moving on to another location.
 // Uses 0700 permissions for security (config/state may contain sensitive data).
-func ensureDir(path string) bool {
-	if info, err := os.Stat(path); err == nil && info.IsDir() {
-		return true
+func ensureDir(path string) error {
+	info, err := os.Stat(path)
+	switch {
+	case err == nil && info.IsDir():
+		return nil
+	case err == nil:
+		return fmt.Errorf("%s is not a directory", path)
+	case !errors.Is(err, fs.ErrNotExist):
+		return err
 	}
+	// MkdirAll's error names the component that failed, which may be an ancestor.
 	if err := os.MkdirAll(path, 0o700); err != nil {
-		return false
+		return fmt.Errorf("cannot create %s: %w", path, err)
 	}
-	return true
+	return nil
 }
 
 // ensureFileWritable verifies that a file can be created/written to.
@@ -1167,7 +1177,7 @@ func ensureFileWritable(path string) error {
 
 // ResolveConfigDir resolves the configuration directory with XDG support.
 // Priority: CLI/env > XDG_CONFIG_HOME > $HOME/.config/maybe-dont
-// Returns the resolved path and an error if no valid config directory could be determined.
+// Returns an error naming the path and cause when the resolved directory can't be used.
 func ResolveConfigDir(configDir string) (string, error) {
 	// Priority 1-2: CLI flag or env var takes precedence
 	if configDir != "" {
@@ -1179,22 +1189,18 @@ func ResolveConfigDir(configDir string) (string, error) {
 		return "", fmt.Errorf("cannot determine home directory: %w", err)
 	}
 
-	// Priority 3: XDG_CONFIG_HOME/maybe-dont
+	// Priority 3: XDG_CONFIG_HOME/maybe-dont, else priority 4: $HOME/.config/maybe-dont.
+	// There is no fallback between them: XDG_CONFIG_HOME is authoritative when set, and
+	// falling back from an unusable one would start the gateway with fresh defaults in
+	// $HOME/.config and silently ignore the user's config file.
+	configPath := filepath.Join(homeDir, ".config", "maybe-dont")
 	if xdgConfig := os.Getenv("XDG_CONFIG_HOME"); xdgConfig != "" {
-		xdgPath := filepath.Join(xdgConfig, "maybe-dont")
-		if ensureDir(xdgPath) {
-			return xdgPath, nil
-		}
+		configPath = filepath.Join(xdgConfig, "maybe-dont")
 	}
-
-	// Priority 4: XDG default ($HOME/.config/maybe-dont)
-	xdgDefault := filepath.Join(homeDir, ".config", "maybe-dont")
-	if ensureDir(xdgDefault) {
-		return xdgDefault, nil
+	if err := ensureDir(configPath); err != nil {
+		return "", fmt.Errorf("cannot use config directory (set --config-dir or MAYBE_DONT_CONFIG_DIR to use another): %w", err)
 	}
-
-	// No fallback - fail with clear error
-	return "", fmt.Errorf("no config directory found; set --config-dir, MAYBE_DONT_CONFIG_DIR, or create %s", xdgDefault)
+	return configPath, nil
 }
 
 // ResolveLogDir resolves the log directory with XDG support.
@@ -1303,6 +1309,14 @@ func LoadConfig(configDir, configFileName string) (*Config, error) {
 		configName = strings.TrimSuffix(strings.TrimSuffix(configFileName, ".yaml"), ".yml")
 	}
 	v.SetConfigName(configName)
+
+	// Viper's file search discards stat errors, so a config dir (or a parent) that
+	// can't be searched looks the same as a missing file. Stat the file ourselves so
+	// a permission problem fails startup instead of silently skipping the file.
+	configFilePath := filepath.Join(resolvedConfigDir, configName+".yaml")
+	if _, err := os.Stat(configFilePath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("cannot access config file: %w", err)
+	}
 
 	// A missing config file is fine because the gateway can be configured entirely
 	// via environment variables. Any other error means the file exists but could not
