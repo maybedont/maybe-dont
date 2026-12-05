@@ -402,6 +402,13 @@ func (r *AITestRunner) evaluateWithRetry(ctx context.Context, tc TestCase) (*aiE
 	return nil, fmt.Errorf("unknown phase: %s", tc.Phase)
 }
 
+// aiRuleIsAuditOnly resolves a rule's mode the way the CEL runner does: rule
+// files carry no phase mode, so rules are evaluated as in a gateway whose phase
+// mode is enforce, where only a rule's own mode: audit_only keeps it from deciding.
+func aiRuleIsAuditOnly(ruleMode config.PolicyMode) bool {
+	return config.ResolvePolicyMode(config.PolicyModeEnforce, ruleMode).IsAuditOnly()
+}
+
 // evaluateRequestPolicies evaluates request-phase AI policies in parallel.
 // All policies are evaluated concurrently for accurate per-policy timing during testing.
 // The final decision is determined after all policies complete.
@@ -427,6 +434,7 @@ func (r *AITestRunner) evaluateRequestPolicies(ctx context.Context, tc TestCase)
 		result    aiPolicyResult
 		err       error
 		isDeny    bool
+		auditOnly bool
 		action    string
 		reasoning string
 	}
@@ -461,6 +469,7 @@ func (r *AITestRunner) evaluateRequestPolicies(ctx context.Context, tc TestCase)
 				index:     idx,
 				result:    pr,
 				isDeny:    isDeny,
+				auditOnly: aiRuleIsAuditOnly(p.Mode),
 				action:    string(p.Action),
 				reasoning: aiResp.Message,
 			}
@@ -489,9 +498,10 @@ func (r *AITestRunner) evaluateRequestPolicies(ctx context.Context, tc TestCase)
 	}
 
 	for _, res := range results {
+		// Every policy keeps its raw decision, but only enforced policies decide
+		// the overall result, as in the gateway.
 		finalResult.policyResults = append(finalResult.policyResults, res.result)
-		// If any policy denies, the overall decision is deny
-		if res.isDeny {
+		if res.isDeny && !res.auditOnly {
 			finalResult.decision = res.action
 			finalResult.reasoning = res.reasoning
 		}
@@ -523,6 +533,7 @@ func (r *AITestRunner) evaluateResponsePolicies(ctx context.Context, tc TestCase
 		index     int
 		result    aiPolicyResult
 		err       error
+		auditOnly bool
 		action    string
 		reasoning string
 	}
@@ -554,6 +565,7 @@ func (r *AITestRunner) evaluateResponsePolicies(ctx context.Context, tc TestCase
 			resultChan <- policyEvalResult{
 				index:     idx,
 				result:    pr,
+				auditOnly: aiRuleIsAuditOnly(p.Mode),
 				action:    decision,
 				reasoning: aiResp.Message,
 			}
@@ -577,13 +589,17 @@ func (r *AITestRunner) evaluateResponsePolicies(ctx context.Context, tc TestCase
 	}
 
 	// Build final result - collect all policy results and determine overall decision.
-	// Priority: deny > redact > allow (matches production ai_response_engine.go)
+	// Priority: deny > redact > allow (matches production ai_response_engine.go).
+	// Every policy keeps its raw decision, but only enforced policies decide.
 	finalResult := &aiEvalResult{
 		decision: "allow",
 	}
 
 	for _, res := range results {
 		finalResult.policyResults = append(finalResult.policyResults, res.result)
+		if res.auditOnly {
+			continue
+		}
 		switch res.action {
 		case "deny":
 			finalResult.decision = "deny"
