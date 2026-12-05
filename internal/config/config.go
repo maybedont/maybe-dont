@@ -261,6 +261,17 @@ type ClientConfig struct {
 	// internal addresses. Enable only for downstream servers you trust.
 	AllowCrossOriginRedirects bool `mapstructure:"allow_cross_origin_redirects"`
 
+	// ExposePrompts and ExposeResources control whether this server's prompts
+	// and its resources and resource templates are offered to agents. Both
+	// default to true. Prompt gets and resource reads are written to the
+	// audit log but are NOT checked by request or response policy, so a
+	// deny-everything rule does not stop them. Set these to false to hide
+	// them from prompts/list and resources/list; a direct get or read of a
+	// hidden item fails as unknown. Pass-through servers never expose prompts
+	// or resources today, so these have no effect on them.
+	ExposePrompts   *bool `mapstructure:"expose_prompts"`
+	ExposeResources *bool `mapstructure:"expose_resources"`
+
 	// Initialization configuration for stdio clients
 	StartupTimeoutMs      int `mapstructure:"startup_timeout_ms"`     // Timeout for process startup (default: 30000ms)
 	InitializationRetries int `mapstructure:"initialization_retries"` // Number of retry attempts (default: 5)
@@ -288,6 +299,20 @@ type ClientConfig struct {
 		} `mapstructure:"pass_through"`
 	} `mapstructure:"auth"`
 }
+
+// ExposesPrompts reports whether this server's prompts are offered to
+// agents. Unset means true, the default.
+func (c ClientConfig) ExposesPrompts() bool {
+	return c.ExposePrompts == nil || *c.ExposePrompts
+}
+
+// ExposesResources reports whether this server's resources and resource
+// templates are offered to agents. Unset means true, the default.
+func (c ClientConfig) ExposesResources() bool {
+	return c.ExposeResources == nil || *c.ExposeResources
+}
+
+func boolPtr(v bool) *bool { return &v }
 
 // CredentialMapping defines how to map a credential from incoming headers to downstream
 type CredentialMapping struct {
@@ -438,8 +463,11 @@ type AuditConfig struct {
 
 	// IncludeArgumentValues controls whether full argument values are included in audit entries.
 	// When true (default), full argument values are included for forensic analysis.
-	// When false, only argument flags/names are included (CLI) or param keys (MCP tools)
-	// to protect sensitive data like tokens and passwords.
+	// When false, values are left out to protect sensitive data like tokens and passwords.
+	// CLI commands keep only argument flags/names.
+	// MCP tool calls keep only param keys.
+	// MCP prompt gets keep only argument names.
+	// MCP resource reads keep the URI without its query string, fragment or userinfo.
 	IncludeArgumentValues *bool `mapstructure:"include_argument_values"`
 }
 
@@ -812,6 +840,8 @@ var knownClientConfigFields = map[string]bool{
 	"ARGS":                          true,
 	"COMMAND_ARGS":                  true,
 	"ALLOW_CROSS_ORIGIN_REDIRECTS":  true,
+	"EXPOSE_PROMPTS":                true,
+	"EXPOSE_RESOURCES":              true,
 	"STARTUP_TIMEOUT_MS":            true,
 	"INITIALIZATION_RETRIES":        true,
 	"RETRY_DELAY_MS":                true,
@@ -928,7 +958,8 @@ func isValidFieldPath(path string) bool {
 
 // parseDownstreamServersFromEnv scans environment variables and builds/updates
 // the DownstreamMCPServers map from MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_* vars.
-func parseDownstreamServersFromEnv(servers map[string]ClientConfig, envPrefix string) map[string]ClientConfig {
+// It returns an error naming each variable whose value can't be applied.
+func parseDownstreamServersFromEnv(servers map[string]ClientConfig, envPrefix string) (map[string]ClientConfig, error) {
 	if servers == nil {
 		servers = make(map[string]ClientConfig)
 	}
@@ -947,8 +978,9 @@ func parseDownstreamServersFromEnv(servers map[string]ClientConfig, envPrefix st
 		}
 	}
 
-	// Group by client name
-	clientEnvVars := make(map[string]map[string]string)
+	// Group by client name, keeping each variable's name for error messages
+	type envField struct{ envKey, value string }
+	clientEnvVars := make(map[string]map[string]envField)
 	for envKey, envValue := range envVars {
 		suffix := strings.TrimPrefix(envKey, prefix)
 		clientName, fieldPath, ok := extractClientNameAndPath(suffix)
@@ -957,28 +989,34 @@ func parseDownstreamServersFromEnv(servers map[string]ClientConfig, envPrefix st
 		}
 
 		if clientEnvVars[clientName] == nil {
-			clientEnvVars[clientName] = make(map[string]string)
+			clientEnvVars[clientName] = make(map[string]envField)
 		}
-		clientEnvVars[clientName][fieldPath] = envValue
+		clientEnvVars[clientName][fieldPath] = envField{envKey: envKey, value: envValue}
 	}
 
 	// Process each client
+	var errs []error
 	for clientName, fields := range clientEnvVars {
 		client := servers[clientName] // Get existing or zero value
 
 		// Process each field
-		for fieldPath, value := range fields {
-			applyClientConfigField(&client, fieldPath, value)
+		for fieldPath, field := range fields {
+			if err := applyClientConfigField(&client, fieldPath, field.value); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", field.envKey, err))
+			}
 		}
 
 		servers[clientName] = client
 	}
 
-	return servers
+	return servers, errors.Join(errs...)
 }
 
 // applyClientConfigField applies a single field value to a ClientConfig based on the field path.
-func applyClientConfigField(client *ClientConfig, fieldPath, value string) {
+// The expose fields reject a value that isn't a boolean, because ignoring it would leave
+// prompts or resources exposed that the operator meant to hide. Other fields keep their
+// historical behavior of ignoring unparseable values.
+func applyClientConfigField(client *ClientConfig, fieldPath, value string) error {
 	switch {
 	case fieldPath == "TYPE":
 		client.Type = value
@@ -996,6 +1034,18 @@ func applyClientConfigField(client *ClientConfig, fieldPath, value string) {
 		if v, err := strconv.ParseBool(value); err == nil {
 			client.AllowCrossOriginRedirects = v
 		}
+	case fieldPath == "EXPOSE_PROMPTS":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean %q", value)
+		}
+		client.ExposePrompts = &v
+	case fieldPath == "EXPOSE_RESOURCES":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean %q", value)
+		}
+		client.ExposeResources = &v
 	case fieldPath == "STARTUP_TIMEOUT_MS":
 		if v, err := strconv.Atoi(value); err == nil {
 			client.StartupTimeoutMs = v
@@ -1052,6 +1102,7 @@ func applyClientConfigField(client *ClientConfig, fieldPath, value string) {
 		}
 		client.SSEConfig.Headers[headerName] = value
 	}
+	return nil
 }
 
 // applyIndexedHeader handles indexed header format: AUTH_PASS_THROUGH_HEADERS_0_SOURCE_HEADER
@@ -1409,7 +1460,10 @@ func LoadConfig(configDir, configFileName string) (*Config, error) {
 
 	// Parse downstream MCP servers from environment variables
 	// This allows configuring the map-based downstream_mcp_servers entirely via env vars
-	config.DownstreamMCPServers = parseDownstreamServersFromEnv(config.DownstreamMCPServers, v.GetEnvPrefix())
+	config.DownstreamMCPServers, err = parseDownstreamServersFromEnv(config.DownstreamMCPServers, v.GetEnvPrefix())
+	if err != nil {
+		return nil, fmt.Errorf("invalid downstream server environment variable: %w", err)
+	}
 
 	// Set default server type to http if not configured
 	if config.Server.Type == "" {
@@ -1547,6 +1601,15 @@ For each concern, estimate the potential impact category and explain the reasoni
 		}
 		if client.CapabilityRetryDelayMs == 0 {
 			client.CapabilityRetryDelayMs = 500 // 500ms delay between capability retries
+		}
+
+		// Prompts and resources are exposed unless turned off. They are
+		// audited but not policy-checked; see ClientConfig.ExposePrompts.
+		if client.ExposePrompts == nil {
+			client.ExposePrompts = boolPtr(true)
+		}
+		if client.ExposeResources == nil {
+			client.ExposeResources = boolPtr(true)
 		}
 		config.DownstreamMCPServers[name] = client
 	}

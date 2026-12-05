@@ -176,7 +176,7 @@ func parseAuditLine(line []byte) (*AuditLogEntry, time.Time, error) {
 
 // isIdentifiableAuditEntry reports whether a decoded entry is an audit record rather than
 // some other JSON object that happened to unmarshal. Every writer sets source, which lets
-// entries without a tool section (CLI today, prompts and resources later) through. Entries
+// entries without a tool section (CLI, prompts and resources) through. Entries
 // written before source existed are MCP tool calls, so a tool name identifies those.
 func isIdentifiableAuditEntry(entry *AuditEntry) bool {
 	return entry.Source != "" || (entry.Tool != nil && entry.Tool.PrefixedName != "")
@@ -250,6 +250,7 @@ func convertLegacyEntry(legacy *legacyAuditEntry) *AuditEntry {
 type AuditLogFilter struct {
 	Status   string `json:"status"`
 	Source   string `json:"source"`
+	Method   string `json:"method"`
 	ToolName string `json:"tool_name"`
 	Client   string `json:"client"`
 }
@@ -291,13 +292,39 @@ var auditStatuses = []auditStatus{
 	},
 	{
 		name:        "error",
-		description: "policy allowed the tool call but it did not complete (downstream_error is set: validation, session_expired, not_connected, connect or call)",
+		description: "the request was allowed but did not complete (downstream_error is set: validation, session_expired, not_connected, connect or call). Includes prompt gets and resource reads that failed downstream",
 		matches:     func(e *AuditEntry) bool { return e.DownstreamError != "" },
 	},
 }
 
 // auditSources lists the source filter values: one per validation path that writes audit entries.
 var auditSources = []string{"mcp", "cli", "action", "intercept"}
+
+// auditMethods lists the method filter values: the MCP methods that write audit entries.
+var auditMethods = []string{string(mcp.MethodToolsCall), string(mcp.MethodPromptsGet), string(mcp.MethodResourcesRead)}
+
+// auditEntryMethod returns the MCP method of the entry. MCP entries written before the
+// method field existed were all tool calls; entries from other sources have none.
+func auditEntryMethod(entry *AuditEntry) string {
+	if entry.Method == "" && auditEntrySource(entry) == "mcp" && entry.Tool != nil {
+		return string(mcp.MethodToolsCall)
+	}
+	return entry.Method
+}
+
+// auditEntryClient returns the downstream client of a tool, prompt or resource entry.
+func auditEntryClient(entry *AuditEntry) string {
+	switch {
+	case entry.Tool != nil:
+		return entry.Tool.Client
+	case entry.Prompt != nil:
+		return entry.Prompt.Client
+	case entry.Resource != nil:
+		return entry.Resource.Client
+	default:
+		return ""
+	}
+}
 
 // legacyAuditSource is the source of entries written before the source field existed,
 // which were all MCP tool calls.
@@ -341,6 +368,9 @@ func (f AuditLogFilter) validate() error {
 	if f.Source != "" && !slices.Contains(auditSources, f.Source) {
 		return fmt.Errorf("invalid source %q (supported: %s)", f.Source, strings.Join(auditSources, ", "))
 	}
+	if f.Method != "" && !slices.Contains(auditMethods, f.Method) {
+		return fmt.Errorf("invalid method %q (supported: %s)", f.Method, strings.Join(auditMethods, ", "))
+	}
 	return nil
 }
 
@@ -374,6 +404,9 @@ func (h *NativeToolsHandler) handleGetAuditLog(ctx context.Context, req mcp.Call
 			}
 			if s, ok := f["source"].(string); ok {
 				filter.Source = s
+			}
+			if m, ok := f["method"].(string); ok {
+				filter.Method = m
 			}
 			if t, ok := f["tool_name"].(string); ok {
 				filter.ToolName = t
@@ -656,19 +689,19 @@ func (h *NativeToolsHandler) matchesFilter(entry AuditLogEntry, filter AuditLogF
 		return false
 	}
 
-	// tool_name and client describe a tool call, so entries without a tool (such as CLI
-	// validations) never match them.
-	if filter.ToolName != "" || filter.Client != "" {
-		if audit.Tool == nil {
-			return false
-		}
-		// Prefix matching on prefixed_name
-		if filter.ToolName != "" && !strings.HasPrefix(audit.Tool.PrefixedName, filter.ToolName) {
-			return false
-		}
-		if filter.Client != "" && audit.Tool.Client != filter.Client {
-			return false
-		}
+	if filter.Method != "" && auditEntryMethod(audit) != filter.Method {
+		return false
+	}
+
+	// tool_name describes a tool call, so entries without a tool (such as CLI validations,
+	// prompts and resources) never match it. Prefix matching on prefixed_name.
+	if filter.ToolName != "" && (audit.Tool == nil || !strings.HasPrefix(audit.Tool.PrefixedName, filter.ToolName)) {
+		return false
+	}
+
+	// client matches the downstream of a tool call, prompt get or resource read.
+	if filter.Client != "" && auditEntryClient(audit) != filter.Client {
+		return false
 	}
 
 	return true

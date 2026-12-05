@@ -254,19 +254,16 @@ func (h *NativeToolsHandler) getEntriesForReport(ctx context.Context, timeRangeS
 				stats.ErrorCount++
 			}
 
-			// Tool and client stats only cover entries with a tool section; CLI validations have none.
-			if entry.Audit.Tool != nil {
-				toolName := entry.Audit.Tool.PrefixedName
-				if toolName != "" {
-					stats.TopTools[toolName]++
-					uniqueTools[toolName] = true
-
-					// Use the client field directly
-					if entry.Audit.Tool.Client != "" {
-						stats.TopClients[entry.Audit.Tool.Client]++
-						uniqueClients[entry.Audit.Tool.Client] = true
-					}
-				}
+			// Tool stats only cover entries with a tool section; CLI validations, prompts
+			// and resources have none. Prompt gets and resource reads are allowed
+			// requests, so they count above and toward their downstream client here.
+			if entry.Audit.Tool != nil && entry.Audit.Tool.PrefixedName != "" {
+				stats.TopTools[entry.Audit.Tool.PrefixedName]++
+				uniqueTools[entry.Audit.Tool.PrefixedName] = true
+			}
+			if client := auditEntryClient(entry.Audit); client != "" {
+				stats.TopClients[client]++
+				uniqueClients[client] = true
 			}
 
 			// Count requests (not individual rules) that audit_only rules or a

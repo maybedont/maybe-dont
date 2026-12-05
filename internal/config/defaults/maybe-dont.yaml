@@ -14,9 +14,13 @@ logger:
 audit:
   path: maybedont-audit.log # filename, stderr, stdout
   filter: all # all or deny_only
-  # Include full argument values in audit log entries (applies to both CLI and MCP tool calls).
+  # Include full argument values in audit log entries (CLI commands and MCP tool calls, prompt gets and resource reads).
   # When true (default), full argument values are logged for forensic analysis.
-  # When false, only argument flags/names (CLI) or param keys (MCP) are logged to protect sensitive data.
+  # When false, values are left out to protect sensitive data like tokens and passwords.
+  # CLI commands keep only argument flags/names.
+  # MCP tool calls keep only param keys.
+  # MCP prompt gets keep only argument names.
+  # MCP resource reads keep the URI without its query string, fragment or userinfo.
   include_argument_values: true
 
 # Downstream MCP servers configuration
@@ -59,6 +63,17 @@ downstream_mcp_servers:
   #   type: http
   #   url: "https://mcp.example.com/mcp"
   #   allow_cross_origin_redirects: true
+  #
+  # Prompts and resources (including resource templates) are passed through
+  # and written to the audit log, but request and response policies do NOT
+  # check them: a deny-everything rule still lets prompts/get and
+  # resources/read through. Both default to true. To hide a server's prompts
+  # or resources from agents:
+  # example-no-prompts:
+  #   type: http
+  #   url: "https://mcp.example.com/mcp"
+  #   expose_prompts: false    # MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_<NAME>_EXPOSE_PROMPTS
+  #   expose_resources: false  # MAYBE_DONT_DOWNSTREAM_MCP_SERVERS_<NAME>_EXPOSE_RESOURCES
 
 # Server configuration
 server:

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -414,60 +415,19 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 	// Create context with blocking budget for validation handlers
 	validationCtx := WithBlockingBudget(ctx, blockingBudget)
 
-	// writeAuditLog writes the entry for this call. It is deferred so every
-	// return from here on, including a call that passes policy but fails before
-	// or at the downstream, writes exactly one entry and still collects any
-	// audit_only AI results through FinalizeAsync.
-	writeAuditLog := func() {
-		// Calculate total blocked time = validation blocking + tool call duration
+	// The entry for this call is written on every return from here on,
+	// including a call that passes policy but fails before or at the
+	// downstream, so each call writes exactly one entry and still collects
+	// any audit_only AI results through FinalizeAsync.
+	defer func() {
+		// Total blocked time = validation blocking + tool call duration
 		toolDuration := int64(0)
 		if audit.Entry().Tool.DurationMs != nil {
 			toolDuration = *audit.Entry().Tool.DurationMs
 		}
 		audit.SetTotalBlockedMs(blockingBudget.TotalBlockedMs() + toolDuration)
-
-		// Check if there's async work pending (audit_only policies still running)
-		hasAsyncWork := audit.HasAsyncWork()
-		g.logger.Debug(ctx, "Audit log write decision",
-			zap.Bool("has_async_work", hasAsyncWork),
-			zap.String("tool", audit.Entry().Tool.PrefixedName),
-		)
-
-		if hasAsyncWork {
-			// Track this async write for graceful shutdown
-			g.pendingAuditWrites.Add(1)
-			// Create a context with request_id and session_id for async logging (original ctx may be cancelled)
-			asyncCtx := context.WithValue(context.Background(), config.RequestIDKey, audit.Entry().UpstreamRequest.RequestID)
-			asyncCtx = context.WithValue(asyncCtx, config.SessionIDKey, audit.Entry().UpstreamRequest.SessionID)
-			toolName := audit.Entry().Tool.PrefixedName
-			// Write audit log asynchronously after all background work completes
-			go func() {
-				defer g.pendingAuditWrites.Done()
-				g.logger.Debug(asyncCtx, "Starting async audit log finalization",
-					zap.String("tool", toolName),
-				)
-				entry := audit.FinalizeAsync()
-				written, err := g.auditWriter.Write(entry)
-				if err != nil {
-					g.logger.Error(asyncCtx, "Failed to write audit log (async)",
-						zap.Error(err),
-					)
-				} else {
-					g.logger.Debug(asyncCtx, "Async audit log write completed",
-						zap.Bool("written", written),
-						zap.String("tool", toolName),
-					)
-				}
-			}()
-		} else {
-			// Synchronous audit log write
-			entry := audit.Finalize()
-			if _, err := g.auditWriter.Write(entry); err != nil {
-				g.logger.Error(ctx, "Failed to write audit log", zap.Error(err))
-			}
-		}
-	}
-	defer writeAuditLog()
+		g.writeAuditEntry(ctx, audit)
+	}()
 
 	// Validate request through the chain (timing is captured per-policy)
 	g.logger.Debug(ctx, "Starting tool call validation",
@@ -530,23 +490,8 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 		}
 	}
 
-	// Check if we have a valid session
-	if !hasSession {
-		audit.SetDownstreamError(DownstreamErrorSessionExpired)
-		// No session - return a helpful error for AI agents
-		return nil, &SessionExpiredError{
-			SessionID: "",
-			Reason:    "no session established",
-		}
-	}
-
-	// Get the appropriate client for this session
-	clientInfo, err := g.getOrConnectSessionClient(ctx, sessionID, clientName)
+	clientInfo, err := g.auditedSessionClient(ctx, audit, sessionID, hasSession, clientName)
 	if err != nil {
-		audit.SetDownstreamError(sessionClientErrorClass(err))
-		// Every error from getOrConnectSessionClient is safe for the agent
-		// and says what failed, session expiry included, so it passes
-		// through unwrapped.
 		return nil, err
 	}
 
@@ -681,6 +626,64 @@ func (g *Gateway) HandleToolCall(ctx context.Context, req mcp.CallToolRequest) (
 	audit.SetActions(deriveAllowedAuditActions(validationResults, responseOutcome))
 
 	return result, nil
+}
+
+// writeAuditEntry finalizes and writes audit, the one write path for every
+// MCP method. When audit_only AI validation is still running it writes from a
+// goroutine once those results arrive, tracked for graceful shutdown.
+func (g *Gateway) writeAuditEntry(ctx context.Context, audit *AuditContext) {
+	subject := audit.subject()
+	hasAsyncWork := audit.HasAsyncWork()
+	g.logger.Debug(ctx, "Audit log write decision",
+		zap.Bool("has_async_work", hasAsyncWork),
+		zap.String("subject", subject),
+	)
+
+	if !hasAsyncWork {
+		if _, err := g.auditWriter.Write(audit.Finalize()); err != nil {
+			g.logger.Error(ctx, "Failed to write audit log", zap.Error(err))
+		}
+		return
+	}
+
+	g.pendingAuditWrites.Add(1)
+	// The request context may be cancelled by the time the AI results
+	// arrive, so the async logs carry request_id and session_id on a fresh one.
+	asyncCtx := context.WithValue(context.Background(), config.RequestIDKey, audit.Entry().UpstreamRequest.RequestID)
+	asyncCtx = context.WithValue(asyncCtx, config.SessionIDKey, audit.Entry().UpstreamRequest.SessionID)
+	go func() {
+		defer g.pendingAuditWrites.Done()
+		g.logger.Debug(asyncCtx, "Starting async audit log finalization", zap.String("subject", subject))
+		written, err := g.auditWriter.Write(audit.FinalizeAsync())
+		if err != nil {
+			g.logger.Error(asyncCtx, "Failed to write audit log (async)", zap.Error(err))
+			return
+		}
+		g.logger.Debug(asyncCtx, "Async audit log write completed",
+			zap.Bool("written", written),
+			zap.String("subject", subject),
+		)
+	}()
+}
+
+// auditedSessionClient returns the caller's session client for clientName.
+// When it can't, it records on audit why the call never reached the
+// downstream. Every error it returns is safe for the agent and says what
+// failed, session expiry included, so callers pass it through unwrapped.
+func (g *Gateway) auditedSessionClient(ctx context.Context, audit *AuditContext, sessionID string, hasSession bool, clientName string) (*SessionClientInfo, error) {
+	if !hasSession {
+		audit.SetDownstreamError(DownstreamErrorSessionExpired)
+		return nil, &SessionExpiredError{
+			SessionID: "",
+			Reason:    "no session established",
+		}
+	}
+	clientInfo, err := g.getOrConnectSessionClient(ctx, sessionID, clientName)
+	if err != nil {
+		audit.SetDownstreamError(sessionClientErrorClass(err))
+		return nil, err
+	}
+	return clientInfo, nil
 }
 
 // sessionClientErrorClass classifies an error from getOrConnectSessionClient.
@@ -943,29 +946,30 @@ func containsAny(s string, substrings ...string) bool {
 	return false
 }
 
-// Prompt handler function
+// HandlePromptCall forwards prompts/get to the downstream. Prompts are not
+// policy-checked (expose_prompts: false hides them instead), but every get
+// writes one audit entry, including one that fails downstream.
 func (g *Gateway) HandlePromptCall(ctx context.Context, req mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 	// Parse the prefixed prompt name to get client name and original prompt name
 	clientName, originalPromptName, err := ParsePrefixedName(req.Params.Name)
 	if err != nil {
+		// The SDK only routes registered names here, so this can't happen
+		// for a real request; there is no client to attribute an entry to.
 		return nil, fmt.Errorf("invalid prompt name format: %w", err)
 	}
 
-	// Get session ID from context
 	sessionID, hasSession := GetSessionIDFromContext(ctx)
-	if !hasSession {
-		return nil, &SessionExpiredError{
-			SessionID: "",
-			Reason:    "no session established",
-		}
-	}
+	ctx = WithSessionID(ctx, sessionID)
+	audit := NewPromptAuditContext(req.Params.Name, clientName, g.auditPromptArguments(req.Params.Arguments), sessionID)
+	g.setAuditRequestMetadata(ctx, audit)
+	start := time.Now()
+	defer func() {
+		audit.SetTotalBlockedMs(time.Since(start).Milliseconds())
+		g.writeAuditEntry(ctx, audit)
+	}()
 
-	// Get the appropriate client for this session
-	clientInfo, err := g.getOrConnectSessionClient(ctx, sessionID, clientName)
+	clientInfo, err := g.auditedSessionClient(ctx, audit, sessionID, hasSession, clientName)
 	if err != nil {
-		// Every error from getOrConnectSessionClient is safe for the agent
-		// and says what failed, session expiry included, so it passes
-		// through unwrapped.
 		return nil, err
 	}
 
@@ -975,34 +979,43 @@ func (g *Gateway) HandlePromptCall(ctx context.Context, req mcp.GetPromptRequest
 
 	result, err := clientInfo.Client.GetPrompt(ctx, originalReq)
 	if err != nil {
+		audit.SetDownstreamError(DownstreamErrorCall)
 		return nil, g.downstreamCallError(ctx, sessionID, clientName, clientInfo.Config, "prompts/get", err)
 	}
 	return result, nil
 }
 
-// handleResourceRequest is a helper function that handles both resource and resource template requests
+// handleResourceRequest forwards resources/read, for a resource or a resource
+// template, to the downstream. Resources are not policy-checked
+// (expose_resources: false hides them instead), but every read writes one
+// audit entry, including one that fails downstream.
+//
+// The SDK's resource handler returns only the contents, so the downstream
+// result's _meta is not passed on.
 func (g *Gateway) handleResourceRequest(ctx context.Context, req mcp.ReadResourceRequest, resourceType string) ([]mcp.ResourceContents, error) {
 	// Parse the prefixed URI to get client name and original URI
 	clientName, originalURI, err := ParsePrefixedName(req.Params.URI)
 	if err != nil {
+		// As for prompts, the SDK only routes registered URIs here.
 		return nil, fmt.Errorf("invalid %s URI format: %w", resourceType, err)
 	}
 
-	// Get session ID from context
 	sessionID, hasSession := GetSessionIDFromContext(ctx)
-	if !hasSession {
-		return nil, &SessionExpiredError{
-			SessionID: "",
-			Reason:    "no session established",
-		}
+	ctx = WithSessionID(ctx, sessionID)
+	auditURI := req.Params.URI
+	if !g.config.Audit.ShouldIncludeArgumentValues() {
+		auditURI = PrefixName(clientName, redactResourceURI(originalURI))
 	}
+	audit := NewResourceAuditContext(auditURI, clientName, sessionID)
+	g.setAuditRequestMetadata(ctx, audit)
+	start := time.Now()
+	defer func() {
+		audit.SetTotalBlockedMs(time.Since(start).Milliseconds())
+		g.writeAuditEntry(ctx, audit)
+	}()
 
-	// Get the appropriate client for this session
-	clientInfo, err := g.getOrConnectSessionClient(ctx, sessionID, clientName)
+	clientInfo, err := g.auditedSessionClient(ctx, audit, sessionID, hasSession, clientName)
 	if err != nil {
-		// Every error from getOrConnectSessionClient is safe for the agent
-		// and says what failed, session expiry included, so it passes
-		// through unwrapped.
 		return nil, err
 	}
 
@@ -1012,6 +1025,7 @@ func (g *Gateway) handleResourceRequest(ctx context.Context, req mcp.ReadResourc
 
 	result, err := clientInfo.Client.ReadResource(ctx, originalReq)
 	if err != nil {
+		audit.SetDownstreamError(DownstreamErrorCall)
 		return nil, g.downstreamCallError(ctx, sessionID, clientName, clientInfo.Config, "resources/read", err)
 	}
 	return result.Contents, nil
@@ -1025,6 +1039,122 @@ func (g *Gateway) HandleResourceCall(ctx context.Context, req mcp.ReadResourceRe
 // Resource template handler function
 func (g *Gateway) HandleResourceTemplateCall(ctx context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
 	return g.handleResourceRequest(ctx, req, "resource template")
+}
+
+// setAuditRequestMetadata records the client IP, User-Agent and request ID
+// the middleware put on ctx.
+func (g *Gateway) setAuditRequestMetadata(ctx context.Context, audit *AuditContext) {
+	clientIP, _ := GetClientIP(ctx)
+	userAgent, _ := GetUserAgent(ctx)
+	requestID, _ := GetRequestID(ctx)
+	audit.entry.UpstreamRequest.ClientIP = clientIP
+	audit.entry.UpstreamRequest.RequestID = requestID
+	audit.SetUserAgent(userAgent)
+}
+
+// auditPromptArguments returns prompt arguments as the audit entry records
+// them: as sent, or with values redacted when include_argument_values is
+// false, exactly like tool params. Nil when there are none.
+func (g *Gateway) auditPromptArguments(args map[string]string) map[string]interface{} {
+	if len(args) == 0 {
+		return nil
+	}
+	params := make(map[string]interface{}, len(args))
+	for k, v := range args {
+		params[k] = v
+	}
+	if !g.config.Audit.ShouldIncludeArgumentValues() {
+		return redactToolParams(params)
+	}
+	return params
+}
+
+// redactResourceURI returns uri without query string, fragment or userinfo,
+// the parts where a templated URI carries tokens. Audit entries use it when
+// include_argument_values is false, and logs always use it. It works on the
+// string rather than url.Parse because resource URIs use arbitrary schemes and
+// need not parse.
+//
+// A password can hold an unescaped '/', '?' or '#', so the userinfo search
+// runs over the whole URI before anything is cut. Any '@' could end userinfo
+// except one starting a path segment (as in "@scope/pkg"). When the last such
+// '@' sits inside the authority, the host and path after it are kept as
+// usual. When it sits past a '/', '?' or '#' there is no telling userinfo from
+// an ordinary '@', so only the host after it is kept: that can name the wrong
+// host for a URI like "mail://box/user@example.com", but it never keeps text
+// that may be a credential. An opaque URI with an '@' anywhere keeps only its
+// scheme. Path segments are otherwise kept verbatim: they identify the
+// resource, though a template that puts a secret in the path still records it.
+//
+// TODO: replace with an exported any-scheme helper in internal/redact once
+// #181 lands (not redact.URL, which blanks non-http URIs).
+func redactResourceURI(uri string) string {
+	scheme, rest, hasAuthority := strings.Cut(uri, "://")
+	if !hasAuthority {
+		if opaqueScheme, _, hasScheme := strings.Cut(uri, ":"); hasScheme && strings.Contains(uri, "@") {
+			return opaqueScheme + ":"
+		}
+		return stripQueryAndFragment(uri)
+	}
+	at := lastUserinfoAt(rest)
+	if at < 0 {
+		return scheme + "://" + stripQueryAndFragment(rest)
+	}
+	afterAt := stripQueryAndFragment(rest[at+1:])
+	if strings.ContainsAny(rest[:at], "/?#") {
+		host, _, _ := strings.Cut(afterAt, "/")
+		return scheme + "://" + host
+	}
+	return scheme + "://" + afterAt
+}
+
+// lastUserinfoAt returns the index in rest (a URI after "scheme://") of the
+// last '@' that could end userinfo, or -1 if there is none. An '@' right after
+// a '/' in the path starts a path segment and is ordinary, unless the text
+// before the first '/' looks like "user:password" (a ':' not followed by a
+// numeric port): then a password ending in '/' would otherwise leak, as in
+// "s3://key:secret/@bucket". Past a '?' or '#' every '@' counts, since the
+// '?' or '#' may itself be part of a password.
+func lastUserinfoAt(rest string) int {
+	pathEnd := strings.IndexAny(rest, "?#")
+	if pathEnd < 0 {
+		pathEnd = len(rest)
+	}
+	leadingAtIsOrdinary := !looksLikeUserinfo(rest[:pathEnd])
+	for i := len(rest) - 1; i >= 0; i-- {
+		if rest[i] != '@' {
+			continue
+		}
+		if leadingAtIsOrdinary && i > 0 && i < pathEnd && rest[i-1] == '/' {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+// looksLikeUserinfo reports whether the text before the first '/' of a URI
+// path holds a ':' that can't be a host:port separator, so it may be the
+// "user:password" of a password containing '/'. A bracketed IPv6 host's
+// colons are ignored.
+func looksLikeUserinfo(beforeQuery string) bool {
+	hostPort, _, _ := strings.Cut(beforeQuery, "/")
+	if end := strings.LastIndex(hostPort, "]"); end >= 0 {
+		hostPort = hostPort[end+1:]
+	}
+	colon := strings.LastIndex(hostPort, ":")
+	if colon < 0 {
+		return false
+	}
+	port := hostPort[colon+1:]
+	return port == "" || strings.Trim(port, "0123456789") != ""
+}
+
+func stripQueryAndFragment(uri string) string {
+	if i := strings.IndexAny(uri, "?#"); i >= 0 {
+		return uri[:i]
+	}
+	return uri
 }
 
 // DiscoverPassThroughTools implements PassThroughDiscoveryProvider interface.
