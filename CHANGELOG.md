@@ -1,3 +1,15 @@
+## v1.10.0 (2026-12-05)
+
+### Fix
+
+- mask CLI argument values in audit entries and logs (#184)
+- audit prompt and resource calls and add per-downstream expose switches (#185)
+- audit failed downstream calls and response validation outcomes (#182)
+- redact secrets from AI provider and downstream errors (#181)
+- return CLI entries and empty arrays from get_audit_log (#180)
+- match gateway per-rule mode in the policy test runner (#183)
+- fail startup when the config directory can't be read (#179)
+
 ## v1.9.0 (2026-11-29)
 
 ### BREAKING CHANGE
